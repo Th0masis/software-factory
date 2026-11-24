@@ -658,6 +658,7 @@ def _read_event_log(path, job_id):
 
     events = []
     job = None
+    workflow_version = None
     for sequence, line in enumerate(contents.splitlines(), start=1):
         try:
             event = json.loads(line)
@@ -708,9 +709,15 @@ def _read_event_log(path, job_id):
                 or event_job.resume_state is not None
             ):
                 raise ConfigurationError(f"invalid initial event for job {job_id}")
+            if "workflow_version" in event:
+                if type(event["workflow_version"]) is not int or event["workflow_version"] != 2:
+                    raise ConfigurationError(f"invalid workflow version for job {job_id}")
+                workflow_version = 2
         else:
             if job is None:
                 raise ConfigurationError(f"invalid event type for job {job_id}")
+            if workflow_version == 2 and "workflow_version" in event:
+                raise ConfigurationError(f"unexpected workflow version for job {job_id}")
             if event["type"] in {"JOB_STATE_CHANGED", "JOB_RESUMED"}:
                 if (
                     event.get("from") != job.state
@@ -826,6 +833,11 @@ def _read_event_log(path, job_id):
                     )
                 )
                 if is_spec_approval:
+                    if workflow_version == 2:
+                        # shortcut: block v2 G0 until accepted-baseline validation exists.
+                        raise ConfigurationError(
+                            f"initial baseline has not been accepted for job {job_id}"
+                        )
                     input_path = event.get("input_path")
                     input_sha256 = event.get("input_sha256")
                     if (
@@ -1016,7 +1028,7 @@ def _read_event_log(path, job_id):
                 _validate_initializer_artifacts(path.parent, event)
             elif event["type"] == "WORKTREE_ATTACH_STARTED":
                 if (
-                    job.state != "SPEC_APPROVED"
+                    job.state != ("DRAFT_SPEC" if workflow_version == 2 else "SPEC_APPROVED")
                     or job.worktree_status != "not_attached"
                     or event_job.worktree_status != "attaching"
                     or not event_job.work_branch
@@ -1158,6 +1170,7 @@ def create_job(factory_root, project_path, title):
         "ts": timestamp,
         "job_id": job_id,
         "type": "JOB_CREATED",
+        "workflow_version": 2,
         "actor": getpass.getuser(),
         "reason": "Job created",
         "data": job.model_dump(mode="json"),
@@ -1203,7 +1216,10 @@ def _read_job_contents(job_dir, job_id):
     if snapshot != job:
         _write_snapshot(snapshot_path, job)
     _write_job_projections(job_dir, events)
-    return {"job": job.model_dump(mode="json"), "last_event": events[-1]}
+    result = {"job": job.model_dump(mode="json"), "last_event": events[-1]}
+    if events[0].get("workflow_version") == 2:
+        result["workflow_version"] = 2
+    return result
 
 
 def read_job(factory_root, job_id):
@@ -1289,6 +1305,8 @@ def register_spec(factory_root, job_id, spec_path, approved):
         job = JobRecord.model_validate(current["job"])
         if job.state != "DRAFT_SPEC":
             raise ConfigurationError("spec registration requires DRAFT_SPEC")
+        if current.get("workflow_version") == 2:
+            raise ConfigurationError("initial baseline has not been accepted")
 
         stored_spec = job_dir / "spec.md"
         if stored_spec.is_symlink() or (
@@ -2761,8 +2779,11 @@ def attach_worktree(factory_root, job_id, branch):
     with _job_lock(job_dir):
         current = _read_job_contents(job_dir, job_id)
         job = JobRecord.model_validate(current["job"])
-        if job.state != "SPEC_APPROVED":
-            raise FactoryError("worktree attach requires SPEC_APPROVED")
+        required_state = (
+            "DRAFT_SPEC" if current.get("workflow_version") == 2 else "SPEC_APPROVED"
+        )
+        if job.state != required_state:
+            raise FactoryError(f"worktree attach requires {required_state}")
         if job.worktree_status != "not_attached":
             raise FactoryError(
                 f"worktree cannot be attached from status: {job.worktree_status}"

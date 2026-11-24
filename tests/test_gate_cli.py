@@ -64,7 +64,11 @@ class GateCliTests(unittest.TestCase):
         )
         self._git("add", ".factory/protected.txt", ".factory/checks.py")
         self._git("commit", "--quiet", "-m", "add project checks")
-        self._git("push", "--quiet", "origin", "main")
+        self._git(
+            "--git-dir", str(self.target_repo.parent / "remote.git"),
+            "fetch", "--quiet", str(self.target_repo),
+            "refs/heads/main:refs/heads/main",
+        )
         self._git("checkout", "--quiet", self.branch)
         self._git("merge", "--quiet", "--no-edit", "main")
         self._git("checkout", "--quiet", "main")

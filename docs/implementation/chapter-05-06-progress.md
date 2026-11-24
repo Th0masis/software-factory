@@ -1,0 +1,39 @@
+# Chapters 5 and 6 - Implementation progress
+
+- **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
+- **Branch:** `feat/baseline-feature-validation`.
+- **Scope:** Slice 1 only; the remaining workflow is not implemented.
+
+## Slice 1 - Workflow version and pre-G0 attachment
+
+- New jobs record `workflow_version: 2` in `JOB_CREATED`; missing version selects historical M1.
+  Replay rejects unsupported or malformed versions, and v2 permits worktree attachment in
+  `DRAFT_SPEC`.
+- G0 is deliberately blocked for v2, including replay of an M1-style approval. This temporary
+  guard must be replaced with validation of an accepted baseline in the later G0/baseline slices;
+  attachment does not yet execute an initial baseline.
+- Historical M1 test fixtures remove the version from their initial event only in test setup.
+  Test Git fixtures use local clone/fetch instead of push; Gate CLI fixtures still merge locally
+  inside the temporary repository.
+- **RED/GREEN from the prior chat:** the new-workflow attach test initially failed due to the
+  missing version, then passed after implementation. The prior focused four-test command passed.
+- **Additional focused verification:** the seven version, recovery, fail-closed replay, and M1
+  CLI tests passed after the final replay adjustment with `uv run --python 3.14 python -m unittest`
+  and these `tests.test_job_create.JobCreateCliTests` selectors:
+  `test_new_workflow_attaches_before_g0_and_blocks_spec_without_baseline`,
+  `test_status_rejects_unknown_workflow_versions_without_rewriting_artifacts`,
+  `test_new_workflow_repairs_interrupted_pre_g0_attach`,
+  `test_v2_replay_rejects_legacy_spec_approval_without_baseline`,
+  `test_prepare_approved_spec_records_hash_and_advances_state`,
+  `test_worktree_attach_uses_existing_approved_local_branch`, and
+  `test_worktree_attach_requires_approved_spec`. An initial run had two fixture errors because
+  Git required an explicit bare `--git-dir`; both passed after correcting the fixture.
+- **Additional checks:** `uv run --python 3.14 python -m compileall -q factory tests` and
+  `git -c core.whitespace=cr-at-eol diff --check` passed.
+- **Full regression:** `uv run --python 3.14 python -m unittest discover -s tests -v` completed
+  140 tests in 781.555 seconds: 139 passed, one skipped because Windows denied symlink creation
+  (WinError 1314). A subsequent focused M1 replay check verifies journal, snapshot and spec bytes
+  remain unchanged. The full run preceded the final M1 replay adjustment and additional
+  assertions; the seven focused tests above were rerun afterwards.
+- **Limits:** No approved adapter, baseline, exception handling, v2 G0, Test Author, checkpoint,
+  or v2 Gate has been implemented or verified. No real agent was run.
