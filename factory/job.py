@@ -93,11 +93,12 @@ class FactoryConfig(BaseModel):
 
     jobs_dir: str = "jobs"
     worktrees_dir: str = "worktrees"
+    projects_dir: str = "projects"
     runner: RunnerConfig = RunnerConfig()
     gate: GateConfig = GateConfig()
     profiles: dict[str, RunnerProfile] = {}
 
-    @field_validator("jobs_dir", "worktrees_dir")
+    @field_validator("jobs_dir", "worktrees_dir", "projects_dir")
     @classmethod
     def validate_storage_path(cls, value):
         if not value.strip():

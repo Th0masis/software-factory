@@ -5,6 +5,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from .adapter import approve_project_checks, propose_project_checks
 from .gate import evaluate_gate
 from .job import (
     ConfigurationError,
@@ -28,6 +29,16 @@ from .job import (
 def _parser():
     parser = argparse.ArgumentParser(prog="factory")
     commands = parser.add_subparsers(dest="command", required=True)
+    project = commands.add_parser("project")
+    project_commands = project.add_subparsers(dest="project_command", required=True)
+    checks = project_commands.add_parser("checks")
+    checks_commands = checks.add_subparsers(dest="checks_command", required=True)
+    propose = checks_commands.add_parser("propose")
+    propose.add_argument("--project", required=True, type=Path)
+    approve = checks_commands.add_parser("approve")
+    approve.add_argument("--project", required=True, type=Path)
+    approve.add_argument("--proposal", required=True, type=Path)
+    approve.add_argument("--approve", action="store_true")
     job = commands.add_parser("job")
     job_commands = job.add_subparsers(dest="job_command", required=True)
     new = job_commands.add_parser("new")
@@ -77,7 +88,14 @@ def _parser():
 def main(argv=None):
     args = _parser().parse_args(argv)
     try:
-        if args.job_command == "new":
+        if args.command == "project":
+            if args.checks_command == "propose":
+                result = propose_project_checks(Path.cwd(), args.project)
+            else:
+                result = approve_project_checks(
+                    Path.cwd(), args.project, args.proposal, args.approve
+                )
+        elif args.job_command == "new":
             result = create_job(Path.cwd(), args.project, args.title)
         elif args.job_command == "prepare":
             if args.stage == "spec":

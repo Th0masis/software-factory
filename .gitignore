@@ -3,6 +3,7 @@
 !/jobs/.gitkeep
 /worktrees/*
 !/worktrees/.gitkeep
+/projects/
 
 # Python
 __pycache__/

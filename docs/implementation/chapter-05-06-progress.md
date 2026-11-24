@@ -2,7 +2,34 @@
 
 - **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
 - **Branch:** `feat/baseline-feature-validation`.
-- **Scope:** Slice 1 only; the remaining workflow is not implemented.
+- **Scope:** Slices 1 and 2 only; the remaining workflow is not implemented.
+
+## Slice 2 - Approved adapter
+
+- New `factory/adapter.py` and CLI `factory project checks propose|approve` (contract section 9).
+  Approved material lives under `<factory>/projects/<project_key>/` (new `projects_dir`
+  config default `projects`, git-ignored), never in the target repository.
+- Project key is SHA-256 of the normcased canonical Git root; `project.json` records key, root and
+  name and is re-verified on every use, so a same-named or copied identity blocks execution.
+- `propose` only checks file/directory existence for informational hints and writes a draft
+  (`proposal.json` plus `adapter.py`) with no commands; the draft adapter template fails closed
+  and the draft cannot be approved until a human supplies checks, discovery mechanism, fast
+  regression IDs and environment identity inputs.
+- `approve --approve` validates the strict config (argument arrays, safe IDs, relative identity
+  files, positive timeouts, native completed exit codes), requires the reviewed adapter hash in
+  the proposal to match its bytes and the proposal identity to match `--project`, then writes an
+  immutable content-addressed revision (`adapter.py`, canonical `config.json`, `approval.json`
+  with actor/time) and an `active.json` pointer.
+- `run_approved_adapter` re-verifies project identity, revision hashes and approval before and
+  after execution, runs `python adapter.py ...` with `shell=False`, timeout, process-tree
+  termination and secret-variable removal. Unapproved/changed bytes raise before launch.
+- Not yet implemented: request/report v2, environment identity capture, job binding, baseline
+  run. Residual risk: approval records are local files; hashes detect byte changes, not a
+  coordinated rewrite of a revision's own record.
+- Verification: RED was the missing `factory.adapter` module; GREEN with 8 new tests in
+  `tests/test_project_checks.py`. Full `uv run --python 3.14 python -m unittest discover -s tests`:
+  148 tests, OK, 1 skip (WinError 1314 symlink permission), 758 s. `compileall` and
+  `git -c core.whitespace=cr-at-eol diff --check` passed. No real agent was run.
 
 ## Slice 1 - Workflow version and pre-G0 attachment
 
