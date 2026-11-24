@@ -6,6 +6,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from .adapter import approve_project_checks, propose_project_checks
+from .baseline import run_baseline
 from .gate import evaluate_gate
 from .job import (
     ConfigurationError,
@@ -82,6 +83,10 @@ def _parser():
     release = worktree_commands.add_parser("release")
     release.add_argument("job_id")
     job_commands.add_parser("list")
+    baseline = job_commands.add_parser("baseline")
+    baseline_commands = baseline.add_subparsers(dest="baseline_command", required=True)
+    baseline_run = baseline_commands.add_parser("run")
+    baseline_run.add_argument("job_id")
     return parser
 
 
@@ -139,6 +144,8 @@ def main(argv=None):
                 )
             )
             return 0 if result.verdict == "PASS" else 1
+        elif args.job_command == "baseline":
+            result = run_baseline(Path.cwd(), args.job_id)
         elif args.job_command == "worktree":
             if args.worktree_command == "attach":
                 result = attach_worktree(Path.cwd(), args.job_id, args.branch)
@@ -159,4 +166,7 @@ def main(argv=None):
         return 1
 
     print(json.dumps(result, sort_keys=True))
+    baseline = result.get("baseline") if isinstance(result, dict) else None
+    if baseline and baseline["status"] == "COMPLETED" and baseline["verdict"] != "PASS":
+        return 1
     return 0

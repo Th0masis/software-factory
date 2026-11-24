@@ -1125,6 +1125,16 @@ def _read_event_log(path, job_id):
                     raise ConfigurationError(
                         f"invalid worktree release event for job {job_id}"
                     )
+            elif event["type"] in {
+                "BASELINE_STARTED",
+                "BASELINE_COMPLETED",
+                "BASELINE_ACCEPTED",
+            }:
+                from .baseline import validate_baseline_event
+
+                validate_baseline_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
             else:
                 raise ConfigurationError(f"invalid event type for job {job_id}")
         job = event_job
@@ -2780,9 +2790,8 @@ def attach_worktree(factory_root, job_id, branch):
     with _job_lock(job_dir):
         current = _read_job_contents(job_dir, job_id)
         job = JobRecord.model_validate(current["job"])
-        required_state = (
-            "DRAFT_SPEC" if current.get("workflow_version") == 2 else "SPEC_APPROVED"
-        )
+        is_v2 = current.get("workflow_version") == 2
+        required_state = "DRAFT_SPEC" if is_v2 else "SPEC_APPROVED"
         if job.state != required_state:
             raise FactoryError(f"worktree attach requires {required_state}")
         if job.worktree_status != "not_attached":
@@ -2855,13 +2864,19 @@ def attach_worktree(factory_root, job_id, branch):
             ["worktree", "add", "--", str(worktree_path), branch],
             "attach local branch",
         )
-        return _record_worktree_event(
+        attached = _record_worktree_event(
             job_dir,
             current,
             "WORKTREE_ATTACH_COMPLETED",
             "Worktree attached",
             {"worktree_status": "attached"},
         )
+    if not is_v2:
+        return attached
+
+    from .baseline import run_baseline
+
+    return run_baseline(factory_root, job_id, automatic=True)
 
 
 def repair_worktree(factory_root, job_id):

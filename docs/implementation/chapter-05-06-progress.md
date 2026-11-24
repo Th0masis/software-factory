@@ -2,7 +2,36 @@
 
 - **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
 - **Branch:** `feat/baseline-feature-validation`.
-- **Scope:** Slices 1 and 2 only; the remaining workflow is not implemented.
+- **Scope:** Slices 1-3 only; the remaining workflow is not implemented.
+
+## Slice 3 - Baseline (PASS only)
+
+- `factory/baseline.py`, `factory job baseline run JOB_ID`, and automatic start after a v2
+  `worktree attach`. Preflight (approved adapter, environment capture, HEAD, clean worktree)
+  failure writes no events and runs no adapter; on attach the job stays `DRAFT_SPEC` with
+  `baseline.status: NOT_STARTED`, explicit `baseline run` exits 2 (unapproved) or 1.
+- Attempt artifacts in `jobs/<id>/gate/<attempt>/`: canonical `request.json` and
+  `environment.json` (replay requires exact canonical bytes), `checks.stdout.txt`,
+  `checks.stderr.txt`, `gate-report.json` (SHA-256 recorded in the event).
+- Events `BASELINE_STARTED`, `BASELINE_COMPLETED`, `BASELINE_ACCEPTED` (job record unchanged),
+  validated in replay (artifact hashes, last-attempt binding, v2 + `DRAFT_SPEC` only). Unfinished
+  `STARTED` means interrupted, never success. `ACCEPTED` only for PASS (`disposition: PASS`,
+  `approval_ids: []`).
+- PASS = valid report, no diagnostics, all required checks PASS, all tests PASS (SKIPPED and
+  NOT_EXECUTED fail). Zero tests with complete discovery is an explicit PASS (`test_count: 0`).
+  Build/test failures are FAIL without diagnostics; integrity/infrastructure problems (timeout,
+  non-zero adapter exit, invalid/foreign/incomplete report, HEAD or worktree mutation, environment
+  change) are FAIL with `diagnostics`. Report extends the contract example with `log_sha256`,
+  `discovery`, `diagnostics`, `adapter`.
+- **Assumption (not explicit in the contract):** environment identity queries `<exe> --version`
+  for declared tools. The adapter still runs via `sys.executable`, not the declared interpreter.
+- **Limits:** exceptions / PASS_WITH_EXCEPTION (slice 4), v2 G0 (still fail-closed, slice 5),
+  recovery of a valid report without events, PASS COMPLETED without ACCEPTED (needs a new
+  explicit attempt). Ignored or transient writes are undetectable.
+- **Verification:** RED = `job baseline` missing (19 failures, 3 errors). GREEN: 9 tests in
+  `tests/test_baseline.py` (one fixture fix: CRLF README hash). Full
+  `discover -s tests`: 157 tests OK, 1 skip (WinError 1314), 744 s; compileall and
+  `diff --check` passed. No real agent.
 
 ## Slice 2 - Approved adapter
 
