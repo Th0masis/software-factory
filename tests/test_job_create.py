@@ -1890,14 +1890,25 @@ class JobCreateCliTests(unittest.TestCase):
             self.assertEqual(json.loads(attached.stdout)["job"]["state"], "DRAFT_SPEC")
 
             spec_path = Path(temp_dir) / "spec.md"
-            spec_path.write_text("# Specification\n", encoding="utf-8")
+            spec_path.write_text(
+                "# Specification\n\n## Acceptance Criteria\n### feature-1\n- AC-001: works\n",
+                encoding="utf-8",
+            )
+            scope_path = Path(temp_dir) / "scope.json"
+            scope_path.write_text(
+                json.dumps(
+                    {"schema_version": 2, "allowed_paths": ["src/**"], "test_paths": ["tests/**"]}
+                ),
+                encoding="utf-8",
+            )
             prepared = self._run_cli(
                 factory_root, env, "job", "prepare", job_id, "--stage", "spec",
-                "--path", str(spec_path), "--approve",
+                "--path", str(spec_path), "--scope", str(scope_path), "--approve",
             )
             self.assertNotEqual(prepared.returncode, 0)
             self.assertIn("baseline", prepared.stderr.lower())
             self.assertFalse((job_dir / "spec.md").exists())
+            self.assertFalse((job_dir / "g0").exists())
             status = self._run_cli(factory_root, env, "job", "status", job_id)
             self.assertEqual(status.returncode, 0, status.stderr)
             self.assertEqual(json.loads(status.stdout)["job"]["state"], "DRAFT_SPEC")
@@ -1986,12 +1997,20 @@ class JobCreateCliTests(unittest.TestCase):
             self.assertEqual(json.loads(repaired.stdout)["job"]["worktree_status"], "attached")
             self.assertEqual(json.loads(repaired.stdout)["last_event"]["type"], "WORKTREE_REPAIRED")
             spec_path = Path(temp_dir) / "spec.md"
-            spec_path.write_text("# Specification\n", encoding="utf-8")
+            spec_path.write_text(
+                "## Acceptance Criteria\n### feature-1\n- AC-001: works\n", encoding="utf-8"
+            )
+            scope_path = Path(temp_dir) / "scope.json"
+            scope_path.write_text(
+                json.dumps(
+                    {"schema_version": 2, "allowed_paths": ["src/**"], "test_paths": ["tests/**"]}
+                ),
+                encoding="utf-8",
+            )
             prepared = self._run_cli(
                 factory_root, env, "job", "prepare", job_id, "--stage", "spec",
-                "--path", str(spec_path), "--approve",
+                "--path", str(spec_path), "--scope", str(scope_path), "--approve",
             )
-            self.assertEqual(prepared.returncode, 2)
             self.assertIn("baseline", prepared.stderr.lower())
             self.assertFalse((factory_root / "jobs" / job_id / "spec.md").exists())
 

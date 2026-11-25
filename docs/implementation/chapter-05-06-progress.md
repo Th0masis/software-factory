@@ -2,7 +2,63 @@
 
 - **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
 - **Branch:** `feat/baseline-feature-validation`.
-- **Scope:** Slices 1-4 only; the remaining workflow is not implemented.
+- **Scope:** Slices 1-5 only; the remaining workflow is not implemented.
+
+## Slice 5 - G0 and acceptance criteria
+
+- `factory job prepare JOB_ID --stage spec --path SPEC --scope SCOPE --approve` now implements
+  v2 G0 (`factory/g0.py::approve_g0`, dispatched from `register_spec` by workflow version).
+  Missing `--approve` or `--scope` and malformed spec/scope exit 2; a missing accepted baseline
+  exits 2; a stale HEAD/adapter/environment or an already valid G0 exits 1. M1 jobs keep the old
+  flow and reject `--scope`. The temporary v2 fail-closed guard in `register_spec` and replay
+  is gone; replay now rejects any v2 `JOB_STATE_CHANGED` except to `NEEDS_HUMAN`/`FAILED`, so
+  `SPEC_APPROVED` is reachable only through `G0_APPROVED`, and v2 `prepare --stage tests` is
+  refused until slices 6+ (otherwise the M1 registration path would be reachable from v2).
+- Spec: exactly one `## Acceptance Criteria` section (ends at the next `## `); `### <feature-id>`
+  headings (`[A-Za-z0-9][A-Za-z0-9._-]*`, unique) and single-line `- AC-NNN: text` bullets
+  (`AC-[0-9]{3,}`, unique in the job). Any other non-blank line, bullet before a feature, empty
+  feature/section, invalid UTF-8 is rejected. Scope: strict JSON, exactly `schema_version: 2`,
+  non-empty `allowed_paths` and `test_paths` validated with the existing safe-glob rules
+  (`gate._normalize_patterns`). Checking candidate test paths against both lists is slice 6.
+- Approval requires: last `BASELINE_STARTED` attempt is `BASELINE_ACCEPTED` (PASS or
+  PASS_WITH_EXCEPTION, no invalidated approvals), clean worktree, HEAD == accepted `candidate_sha`,
+  approved adapter revision and environment hash equal to that attempt (`_prepare_attempt`,
+  repeated at approval time). G0 does not run the adapter and does **not** start Test Author.
+- Storage: immutable copies of the exact input bytes in `jobs/<id>/g0/<g0-uuid>/spec.md` and
+  `scope.json` (the legacy `spec.md` in the job root is not used for v2). The directory is
+  created only after every check passed; an orphan directory after a crash is harmless.
+- Event `G0_APPROVED` (single atomic event; `data` = job in `SPEC_APPROVED`, so there is no
+  separate state-change event): `g0_id`, `spec_path`, `spec_sha256`, `scope_path`,
+  `scope_sha256`, `features` (`[{id, acceptance_criteria[]}]`, recomputed from the stored spec in
+  replay), `job_base_sha` (= accepted `candidate_sha`; not added to `JobRecord`, to keep M1
+  snapshots unchanged), `environment_sha256`, `baseline_attempt_id`, `baseline_report_sha256`,
+  `baseline_disposition`, `approval_ids`; actor = local user. Replay verifies the baseline
+  binding, order (first G0 from `DRAFT_SPEC`; another only from `SPEC_APPROVED` after the previous
+  one was invalidated), artifact hashes and spec/scope re-parse.
+- Invalidation is **derived**, no new event type: a G0 is valid only while its baseline attempt
+  is still the *last* baseline attempt (any later attempt, even a failed or interrupted one,
+  invalidates it - stricter than "accepted baseline changes"). `baseline run` and
+  `approve-exception` are now allowed in `SPEC_APPROVED` for that purpose. HEAD/adapter/
+  environment drift is checked at command time: `factory.g0.require_current_g0(factory_root,
+  job_id)` returns the valid G0 or raises `FactoryError`; slice 6 must call it before launching
+  Test Author. A fresh G0 needs a new accepted baseline whenever HEAD/environment changed.
+- Tests (`tests/test_baseline.py`, 15 new): G0 blocked without/with failed baseline; flags;
+  pinned artifacts and event after PASS, no adapter run and no Test Author event; PASS_WITH_EXCEPTION;
+  13 invalid-spec and 11 invalid-scope cases; stale after HEAD / adapter change; new baseline ->
+  fresh G0 with both G0 events preserved; failed re-baseline keeps G0 unusable; replay tamper
+  (event fields, artifacts, duplicate G0, G0 before acceptance); v2 test registration refused; M1
+  unchanged. Two v2 tests in `tests/test_job_create.py` now pass a valid spec/scope.
+- **RED:** the new tests failed first (`--scope` unknown, exit 2; 8 failures, 2 errors).
+  **GREEN:** `tests/test_baseline.py` 33 tests OK; `test_job_create.py` 65 tests OK after
+  adjusting the two v2 fixtures. Full `discover -s tests`: 181 tests, 1 skip (WinError 1314), 1283 s,
+  one failure (my stale-G0 test expected exit 1 for a failed re-baseline; the order of the
+  "still valid"/"changed" checks was also corrected so a valid-but-stale G0 reports the drift);
+  after that fix `tests/test_baseline.py` was rerun (33 OK) - the whole suite was not rerun.
+  `compileall` and `git -c core.whitespace=cr-at-eol diff --check` passed.
+- **Limits:** approval actor is a local user name; HEAD/environment staleness is not persisted as
+  an event (only derived at command time); `job_base_sha` exists only in the G0 event; a
+  `--scope` file inside the target worktree is accepted (the stored copy is authoritative);
+  acceptance criteria being automatable is not machine-checkable. No real agent was run.
 
 ## Slice 4 - Exceptions
 
@@ -105,7 +161,8 @@
 - New jobs record `workflow_version: 2` in `JOB_CREATED`; missing version selects historical M1.
   Replay rejects unsupported or malformed versions, and v2 permits worktree attachment in
   `DRAFT_SPEC`.
-- G0 is deliberately blocked for v2, including replay of an M1-style approval. This temporary
+- G0 is deliberately blocked for v2, including replay of an M1-style approval (superseded by
+  slice 5: the guard was replaced by accepted-baseline validation). This temporary
   guard must be replaced with validation of an accepted baseline in the later G0/baseline slices;
   attachment does not yet execute an initial baseline.
 - Historical M1 test fixtures remove the version from their initial event only in test setup.

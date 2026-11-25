@@ -659,6 +659,314 @@ class BaselineTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.marker.exists())
 
+    SPEC = (
+        "# Spec\n\nIntro.\n\n## Acceptance Criteria\n\n"
+        "### feature-1\n- AC-001: Saving a profile persists the name\n"
+        "- AC-002: Invalid names are rejected\n\n"
+        "### feature.2\n- AC-003: A profile can be deleted\n\n"
+        "## Notes\n\nNothing here.\n"
+    )
+    SCOPE = {"schema_version": 2, "allowed_paths": ["src/**"], "test_paths": ["tests/**"]}
+
+    def _write(self, name, content):
+        path = self.temp_root / name
+        data = content if isinstance(content, bytes) else content.encode("utf-8")
+        path.write_bytes(data)
+        return path
+
+    def _g0(self, spec=None, scope=None, approve=True, with_scope=True):
+        spec_path = self._write("spec.md", self.SPEC if spec is None else spec)
+        scope_path = self._write(
+            "scope.json", json.dumps(self.SCOPE) if scope is None else scope
+        )
+        extra = (["--scope", str(scope_path)] if with_scope else []) + (
+            ["--approve"] if approve else []
+        )
+        return self._cli(
+            "job", "prepare", self.job_id, "--stage", "spec", "--path", str(spec_path), *extra
+        )
+
+    def _accepted(self, **scenario):
+        self._use_adapter(**(scenario or PASSING))
+        self._attach()
+        self.assertIn("BASELINE_ACCEPTED", self._types())
+
+    def _state(self):
+        return json.loads(self._cli("job", "status", self.job_id).stdout)["job"]["state"]
+
+    def _assert_g0_refused(self, result, code=None):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        if code is not None:
+            self.assertEqual(result.returncode, code, result.stderr)
+        self.assertNotIn("G0_APPROVED", self._types())
+        self.assertFalse((self.job_dir / "g0").exists())
+
+    def test_g0_is_blocked_until_a_baseline_is_accepted(self):
+        self._attach()
+        self._assert_g0_refused(self._g0())
+        self._use_adapter(tests=[["tests/test_a.py::one", "ASSERTION_FAILURE", "a"]])
+        self._baseline()
+        self._assert_g0_refused(self._g0())
+        self.assertEqual(self._state(), "DRAFT_SPEC")
+
+    def test_g0_requires_the_approve_flag_and_a_scope(self):
+        self._accepted()
+        self._assert_g0_refused(self._g0(approve=False), 2)
+        self._assert_g0_refused(self._g0(with_scope=False), 2)
+
+    def test_g0_after_pass_pins_spec_scope_and_feature_ownership(self):
+        self._accepted()
+        self.marker.unlink(missing_ok=True)
+        types_before = self._types()
+
+        result = self._g0()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._types(), types_before + ["G0_APPROVED"])
+        started, event = [e for e in self._events() if e["type"] == "BASELINE_STARTED"][-1], self._events()[-1]
+        accepted = [e for e in self._events() if e["type"] == "BASELINE_ACCEPTED"][-1]
+        directory = self.job_dir / event["spec_path"]
+        spec_bytes = (self.temp_root / "spec.md").read_bytes()
+        scope_bytes = (self.temp_root / "scope.json").read_bytes()
+        self.assertEqual(directory.read_bytes(), spec_bytes)
+        self.assertEqual((self.job_dir / event["scope_path"]).read_bytes(), scope_bytes)
+        self.assertEqual(event["spec_sha256"], hashlib.sha256(spec_bytes).hexdigest())
+        self.assertEqual(event["scope_sha256"], hashlib.sha256(scope_bytes).hexdigest())
+        self.assertEqual(
+            event["features"],
+            [
+                {"id": "feature-1", "acceptance_criteria": ["AC-001", "AC-002"]},
+                {"id": "feature.2", "acceptance_criteria": ["AC-003"]},
+            ],
+        )
+        self.assertEqual(event["job_base_sha"], self.branch_sha)
+        self.assertEqual(event["environment_sha256"], started["environment_sha256"])
+        self.assertEqual(
+            (event["baseline_attempt_id"], event["baseline_report_sha256"],
+             event["baseline_disposition"], event["approval_ids"]),
+            (accepted["attempt_id"], accepted["report_sha256"], "PASS", []),
+        )
+        self.assertTrue(event["actor"])
+        self.assertEqual(json.loads(result.stdout)["job"]["state"], "SPEC_APPROVED")
+        self.assertEqual(self._state(), "SPEC_APPROVED")
+        self.assertFalse(self.marker.exists(), "G0 must not run the adapter")
+        self.assertFalse(any(t.startswith("TEST_AUTHOR") for t in self._types()))
+        self.assertFalse((self.job_dir / "runs").exists())
+        self.assertFalse((self.job_dir / "spec.md").exists())
+        self.assertNotEqual(self._g0().returncode, 0, "a valid G0 must not be approved twice")
+        self.assertEqual(self._types().count("G0_APPROVED"), 1)
+
+    def test_g0_after_pass_with_exception_references_the_approvals(self):
+        attempt_id = self._failed_baseline(["tests/test_a.py::one", "ASSERTION_FAILURE", "a"])
+        self.assertEqual(self._approve(attempt_id, "tests/test_a.py::one").returncode, 0)
+        approval_id = self._events()[-2]["approval_id"]
+
+        result = self._g0()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        event = self._events()[-1]
+        self.assertEqual(event["baseline_disposition"], "PASS_WITH_EXCEPTION")
+        self.assertEqual(event["approval_ids"], [approval_id])
+        self.assertEqual(self._state(), "SPEC_APPROVED")
+
+    def test_g0_rejects_invalid_acceptance_criteria(self):
+        self._accepted()
+        cases = {
+            "no section": "# Spec\n\nText\n",
+            "empty section": "## Acceptance Criteria\n\n",
+            "two sections": self.SPEC + "\n## Acceptance Criteria\n### f\n- AC-009: x\n",
+            "feature without criteria": "## Acceptance Criteria\n### f\n",
+            "duplicate criterion": "## Acceptance Criteria\n### a\n- AC-001: x\n### b\n- AC-001: y\n",
+            "duplicate feature": "## Acceptance Criteria\n### a\n- AC-001: x\n### a\n- AC-002: y\n",
+            "short id": "## Acceptance Criteria\n### a\n- AC-01: x\n",
+            "bad feature id": "## Acceptance Criteria\n### -a\n- AC-001: x\n",
+            "unmapped criterion": "## Acceptance Criteria\n- AC-001: x\n### a\n- AC-002: y\n",
+            "empty text": "## Acceptance Criteria\n### a\n- AC-001:\n",
+            "multi-line criterion": "## Acceptance Criteria\n### a\n- AC-001: x\n  more\n",
+            "stray bullet": "## Acceptance Criteria\n### a\n- AC-001: x\n- not an AC\n",
+            "invalid utf-8": b"## Acceptance Criteria\n### a\n- AC-001: \xff\n",
+        }
+        for name, spec in cases.items():
+            with self.subTest(name):
+                self._assert_g0_refused(self._g0(spec=spec))
+
+    def test_g0_rejects_invalid_scope(self):
+        self._accepted()
+        good = self.SCOPE
+        cases = {
+            "not json": "{",
+            "list": "[]",
+            "missing test_paths": json.dumps({k: v for k, v in good.items() if k != "test_paths"}),
+            "unknown key": json.dumps({**good, "extra": []}),
+            "schema 1": json.dumps({**good, "schema_version": 1}),
+            "bool schema": json.dumps({**good, "schema_version": True}),
+            "empty allowed": json.dumps({**good, "allowed_paths": []}),
+            "empty tests": json.dumps({**good, "test_paths": []}),
+            "unsafe glob": json.dumps({**good, "allowed_paths": ["../x"]}),
+            "absolute glob": json.dumps({**good, "test_paths": ["/etc/**"]}),
+            "duplicate key": '{"schema_version":2,"schema_version":2,"allowed_paths":["a"],"test_paths":["b"]}',
+        }
+        for name, scope in cases.items():
+            with self.subTest(name):
+                self._assert_g0_refused(self._g0(scope=scope))
+
+    def test_g0_is_refused_after_head_or_environment_changes(self):
+        self._accepted()
+        self._worktree_commit()
+        self._assert_g0_refused(self._g0(), 1)
+
+    def _worktree_commit(self):
+        self._git(
+            self.worktree, "-c", "user.name=x", "-c", "user.email=x@example.invalid",
+            "commit", "--quiet", "--allow-empty", "-m", "later",
+        )
+        return self._git(self.worktree, "rev-parse", "HEAD").strip()
+
+    def test_g0_is_refused_after_the_adapter_changes(self):
+        self._accepted()
+        self._use_adapter(tests=[["tests/test_a.py::one", "PASS", None], ["x::two", "PASS", None]])
+        self._assert_g0_refused(self._g0(), 1)
+
+    def test_new_accepted_baseline_invalidates_g0_and_needs_a_fresh_one(self):
+        from factory.g0 import require_current_g0
+
+        self._accepted()
+        self.assertEqual(self._g0().returncode, 0)
+        first = self._events()[-1]
+        self.assertEqual(require_current_g0(self.factory_root, self.job_id)["g0_id"], first["g0_id"])
+
+        head = self._worktree_commit()
+        with self.assertRaises(Exception):
+            require_current_g0(self.factory_root, self.job_id)
+        self._assert_stale_prepare_refused()
+
+        baseline = self._baseline()
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        self.assertEqual(self._state(), "SPEC_APPROVED")
+        with self.assertRaises(Exception):
+            require_current_g0(self.factory_root, self.job_id)
+        other_scope = json.dumps({**self.SCOPE, "allowed_paths": ["src/**", "docs/**"]})
+        result = self._g0(scope=other_scope)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        second = self._events()[-1]
+        self.assertEqual(self._types().count("G0_APPROVED"), 2)
+        self.assertNotEqual(second["g0_id"], first["g0_id"])
+        self.assertEqual(second["job_base_sha"], head)
+        self.assertEqual(
+            (self.job_dir / first["scope_path"]).read_bytes(),
+            json.dumps(self.SCOPE).encode("utf-8"),
+        )
+        self.assertEqual(require_current_g0(self.factory_root, self.job_id)["g0_id"], second["g0_id"])
+        self.assertEqual(self._cli("job", "status", self.job_id).returncode, 0)
+
+    def _assert_stale_prepare_refused(self, code=1):
+        count = len(self._events())
+        self.assertEqual(self._g0().returncode, code)
+        self.assertEqual(len(self._events()), count)
+
+    def test_failed_new_baseline_keeps_g0_unusable(self):
+        from factory.g0 import require_current_g0
+
+        self._accepted()
+        self.assertEqual(self._g0().returncode, 0)
+        self._use_adapter(tests=[["tests/test_a.py::one", "ASSERTION_FAILURE", "a"]])
+        self.assertEqual(self._baseline().returncode, 1)
+
+        with self.assertRaises(Exception):
+            require_current_g0(self.factory_root, self.job_id)
+        self._assert_stale_prepare_refused(2)
+
+    def test_replay_rejects_altered_g0_evidence(self):
+        self._accepted()
+        self.assertEqual(self._g0().returncode, 0)
+        original = (self.job_dir / "events.jsonl").read_bytes()
+        started = [e for e in self._events() if e["type"] == "BASELINE_STARTED"][0]
+        edits = {
+            "spec hash": lambda e: e.update(spec_sha256="0" * 64),
+            "scope hash": lambda e: e.update(scope_sha256="0" * 64),
+            "base sha": lambda e: e.update(job_base_sha="1" * 40),
+            "environment": lambda e: e.update(environment_sha256="2" * 64),
+            "baseline attempt": lambda e: e.update(baseline_attempt_id=started["attempt_id"][::-1]),
+            "report": lambda e: e.update(baseline_report_sha256="3" * 64),
+            "disposition": lambda e: e.update(baseline_disposition="PASS_WITH_EXCEPTION"),
+            "features": lambda e: e.update(features=[{"id": "x", "acceptance_criteria": ["AC-001"]}]),
+            "path": lambda e: e.update(spec_path="../spec.md"),
+            "extra field": lambda e: e.update(unexpected=True),
+            "state": lambda e: e["data"].update(state="DRAFT_SPEC"),
+        }
+        for name, edit in edits.items():
+            with self.subTest(name):
+                self._rewrite_events(lambda events: edit(events[-1]))
+                self.assertEqual(self._cli("job", "status", self.job_id).returncode, 2, name)
+                (self.job_dir / "events.jsonl").write_bytes(original)
+        g0 = self.job_dir / self._events()[-1]["spec_path"]
+        scope = self.job_dir / self._events()[-1]["scope_path"]
+        for path in (g0, scope):
+            with self.subTest(path.name):
+                content = path.read_bytes()
+                path.write_bytes(content + b"\n")
+                self.assertEqual(self._cli("job", "status", self.job_id).returncode, 2)
+                path.write_bytes(content)
+                path.unlink()
+                self.assertEqual(self._cli("job", "status", self.job_id).returncode, 2)
+                path.write_bytes(content)
+        self.assertEqual(self._cli("job", "status", self.job_id).returncode, 0)
+
+    def test_replay_rejects_g0_without_a_valid_predecessor(self):
+        self._accepted()
+        self.assertEqual(self._g0().returncode, 0)
+        self._rewrite_events(
+            lambda events: events.append({**events[-1], "seq": len(events) + 1})
+        )
+        self.assertEqual(self._cli("job", "status", self.job_id).returncode, 2)
+
+    def test_replay_rejects_g0_before_the_baseline_is_accepted(self):
+        self._accepted()
+        self.assertEqual(self._g0().returncode, 0)
+
+        def move(events):
+            accepted = next(i for i, e in enumerate(events) if e["type"] == "BASELINE_ACCEPTED")
+            events[accepted], events[-1] = events[-1], events[accepted]
+            for number, event in enumerate(events, start=1):
+                event["seq"] = number
+
+        self._rewrite_events(move)
+        self.assertEqual(self._cli("job", "status", self.job_id).returncode, 2)
+
+    def test_v2_has_no_test_registration_before_the_test_author_slice(self):
+        self._accepted()
+        self.assertEqual(self._g0().returncode, 0)
+        manifest = self._write("tests.json", json.dumps({"schema_version": 1, "tests": []}))
+        count = len(self._events())
+
+        result = self._cli(
+            "job", "prepare", self.job_id, "--stage", "tests", "--path", str(manifest), "--approve"
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(self._events()), count)
+        self.assertEqual(self._state(), "SPEC_APPROVED")
+
+    def test_historical_m1_jobs_reject_scope_and_keep_the_old_spec_flow(self):
+        events_path = self.job_dir / "events.jsonl"
+        event = json.loads(events_path.read_text(encoding="utf-8"))
+        event.pop("workflow_version")
+        events_path.write_text(json.dumps(event, sort_keys=True) + "\n", encoding="utf-8")
+        refused = self._g0()
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(self._state(), "DRAFT_SPEC")
+        self.assertNotIn("G0_APPROVED", self._types())
+
+        spec = self._write("m1-spec.md", "# M1 spec\n")
+        accepted = self._cli(
+            "job", "prepare", self.job_id, "--stage", "spec", "--path", str(spec), "--approve"
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(self._state(), "SPEC_APPROVED")
+        self.assertEqual((self.job_dir / "spec.md").read_bytes(), spec.read_bytes())
+        self.assertEqual(self._types(), ["JOB_CREATED", "JOB_STATE_CHANGED"])
+
 
 if __name__ == "__main__":
     unittest.main()

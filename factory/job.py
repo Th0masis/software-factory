@@ -758,6 +758,15 @@ def _read_event_log(path, job_id):
                     raise ConfigurationError(
                         f"invalid state event data for job {job_id}"
                     )
+                if (
+                    workflow_version == 2
+                    and event["type"] == "JOB_STATE_CHANGED"
+                    and event_job.state not in {"NEEDS_HUMAN", "FAILED"}
+                ):
+                    raise ConfigurationError(
+                        f"workflow 2 state {event_job.state} requires an accepted "
+                        f"initial baseline and its own approval event for job {job_id}"
+                    )
                 is_spec_approval = (
                     event["type"] == "JOB_STATE_CHANGED"
                     and job.state == "DRAFT_SPEC"
@@ -834,11 +843,6 @@ def _read_event_log(path, job_id):
                     )
                 )
                 if is_spec_approval:
-                    if workflow_version == 2:
-                        # shortcut: block v2 G0 until accepted-baseline validation exists.
-                        raise ConfigurationError(
-                            f"initial baseline has not been accepted for job {job_id}"
-                        )
                     input_path = event.get("input_path")
                     input_sha256 = event.get("input_sha256")
                     if (
@@ -1137,6 +1141,12 @@ def _read_event_log(path, job_id):
                 validate_baseline_event(
                     path.parent, events, event, event_job, job, workflow_version
                 )
+            elif event["type"] == "G0_APPROVED":
+                from .g0 import validate_g0_event
+
+                validate_g0_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
             else:
                 raise ConfigurationError(f"invalid event type for job {job_id}")
         job = event_job
@@ -1291,9 +1301,20 @@ def _record_state_change(job_dir, current, target, reason, resuming=False, detai
     return _persist_event(job_dir, event, updated)
 
 
-def register_spec(factory_root, job_id, spec_path, approved):
+def register_spec(factory_root, job_id, spec_path, approved, scope_path=None):
     if not approved:
         raise ConfigurationError("spec registration requires explicit --approve")
+    _, workflow_dir = _job_location(factory_root, job_id)
+    with _job_lock(workflow_dir):
+        workflow_version = _read_job_contents(workflow_dir, workflow_dir.name).get(
+            "workflow_version"
+        )
+    if workflow_version == 2:
+        from .g0 import approve_g0
+
+        return approve_g0(Path(factory_root), job_id, spec_path, scope_path)
+    if scope_path is not None:
+        raise ConfigurationError("--scope applies only to workflow 2 jobs")
 
     source_path = Path(spec_path)
     if source_path.is_symlink():
@@ -1318,8 +1339,6 @@ def register_spec(factory_root, job_id, spec_path, approved):
         job = JobRecord.model_validate(current["job"])
         if job.state != "DRAFT_SPEC":
             raise ConfigurationError("spec registration requires DRAFT_SPEC")
-        if current.get("workflow_version") == 2:
-            raise ConfigurationError("initial baseline has not been accepted")
 
         stored_spec = job_dir / "spec.md"
         if stored_spec.is_symlink() or (
@@ -1428,6 +1447,10 @@ def register_tests(factory_root, job_id, manifest_path, approved):
     with _job_lock(job_dir):
         current = _read_job_contents(job_dir, job_id)
         job = JobRecord.model_validate(current["job"])
+        if current.get("workflow_version") == 2:
+            raise ConfigurationError(
+                "workflow 2 test registration requires the Test Author and G1 stages"
+            )
         if job.state not in {"SPEC_APPROVED", "TESTS_WRITTEN"}:
             raise ConfigurationError(
                 "test registration requires SPEC_APPROVED or TESTS_WRITTEN"

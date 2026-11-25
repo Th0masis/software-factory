@@ -50,6 +50,7 @@ def _parser():
     prepare.add_argument("--stage", choices=("spec", "tests", "plan"), required=True)
     prepare.add_argument("--path", required=True, type=Path)
     prepare.add_argument("--init-script", type=Path)
+    prepare.add_argument("--scope", type=Path)
     prepare.add_argument("--approve", action="store_true")
     initialize = job_commands.add_parser("initialize")
     initialize.add_argument("job_id")
@@ -111,7 +112,7 @@ def main(argv=None):
         elif args.job_command == "prepare":
             if args.stage == "spec":
                 result = register_spec(
-                    Path.cwd(), args.job_id, args.path, args.approve
+                    Path.cwd(), args.job_id, args.path, args.approve, args.scope
                 )
             elif args.stage == "tests":
                 result = register_tests(

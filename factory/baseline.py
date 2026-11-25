@@ -539,7 +539,7 @@ def validate_baseline_event(job_dir, events, event, event_job, job, workflow_ver
     _expect(
         workflow_version == 2
         and event_job == job
-        and job.state == "DRAFT_SPEC"
+        and job.state in {"DRAFT_SPEC", "SPEC_APPROVED"}
         and job.worktree_status == "attached"
         and set(event) == EVENT_KEYS | EVENT_FIELDS[kind],
         job_id,
@@ -699,8 +699,8 @@ def _prepare_attempt(factory_root, job_id, current):
     job = JobRecord.model_validate(current["job"])
     if current.get("workflow_version") != 2:
         raise FactoryError("initial baseline requires workflow version 2")
-    if job.state != "DRAFT_SPEC":
-        raise FactoryError("initial baseline requires DRAFT_SPEC")
+    if job.state not in {"DRAFT_SPEC", "SPEC_APPROVED"}:
+        raise FactoryError("initial baseline requires DRAFT_SPEC or SPEC_APPROVED")
     if job.worktree_status != "attached" or not job.work_branch or not job.worktree_path:
         raise FactoryError("initial baseline requires an attached worktree")
     project_root, _ = _validate_job_project(job)
