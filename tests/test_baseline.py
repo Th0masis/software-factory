@@ -399,6 +399,254 @@ class BaselineTests(unittest.TestCase):
                 (attempt_dir / name).write_bytes(original)
                 self.assertEqual(self._cli("job", "status", self.job_id).returncode, 0)
 
+    def _failed_baseline(self, *tests):
+        self._attach()
+        self._use_adapter(tests=[list(test) for test in tests])
+        result = self._baseline()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        return json.loads(result.stdout)["baseline"]["attempt_id"]
+
+    def _approve(self, attempt_id, test_id, reason="known failure", approve=True):
+        extra = ["--approve"] if approve else []
+        return self._cli(
+            "job", "baseline", "approve-exception", self.job_id,
+            "--attempt", attempt_id, "--test", test_id, "--reason", reason, *extra,
+        )
+
+    def _types(self):
+        return [event["type"] for event in self._events()]
+
+    def _rewrite_events(self, edit):
+        events = self._events()
+        edit(events)
+        (self.job_dir / "events.jsonl").write_bytes(
+            "".join(json.dumps(event, sort_keys=True) + "\n" for event in events).encode("utf-8")
+        )
+
+    def test_exception_over_a_clean_failure_yields_a_qualified_disposition(self):
+        self._attach()
+        root = json.loads(self._cli("job", "status", self.job_id).stdout)["job"]["worktree_path"]
+        evidence = f"expected 1\r\nfailed in {root}\\mod.py\rend"
+        normalized = "expected 1\nfailed in <WORKTREE>\\mod.py\nend"
+        self._use_adapter(tests=[["tests/test_a.py::test_old", "ASSERTION_FAILURE", evidence]])
+        failed = self._baseline()
+        attempt_id = json.loads(failed.stdout)["baseline"]["attempt_id"]
+        report_sha = json.loads(failed.stdout)["baseline"]["report_sha256"]
+
+        result = self._approve(attempt_id, "tests/test_a.py::test_old", "pre-existing bug 42")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._types()[-3:], ["BASELINE_COMPLETED", "EXCEPTION_APPROVED", "BASELINE_ACCEPTED"])
+        started, completed, approved, accepted = self._events()[-4:]
+        self.assertEqual(completed["verdict"], "FAIL")
+        self.assertEqual(approved["reason"], "pre-existing bug 42")
+        self.assertTrue(approved["actor"])
+        self.assertEqual(
+            {key: approved[key] for key in (
+                "attempt_id", "report_sha256", "candidate_sha", "environment_sha256",
+                "test_id", "category",
+            )},
+            {
+                "attempt_id": attempt_id,
+                "report_sha256": report_sha,
+                "candidate_sha": self.branch_sha,
+                "environment_sha256": started["environment_sha256"],
+                "test_id": "tests/test_a.py::test_old",
+                "category": "assertion",
+            },
+        )
+        self.assertEqual(
+            approved["fingerprint"],
+            {
+                "version": 1,
+                "sha256": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+                "evidence": evidence,
+                "normalized_evidence": normalized,
+            },
+        )
+        self.assertEqual(
+            (accepted["disposition"], accepted["approval_ids"], accepted["report_sha256"]),
+            ("PASS_WITH_EXCEPTION", [approved["approval_id"]], report_sha),
+        )
+        output = json.loads(result.stdout)["exception"]
+        self.assertTrue(output["accepted"])
+        report = json.loads((self.job_dir / completed["report_path"]).read_bytes())
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(self._cli("job", "status", self.job_id).returncode, 0)
+
+    def test_every_failing_test_needs_its_own_approval(self):
+        attempt_id = self._failed_baseline(
+            ["tests/test_a.py::one", "ASSERTION_FAILURE", "a"],
+            ["tests/test_a.py::two", "ASSERTION_FAILURE", "b"],
+            ["tests/test_a.py::ok", "PASS", None],
+        )
+
+        first = self._approve(attempt_id, "tests/test_a.py::one")
+
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertNotIn("BASELINE_ACCEPTED", self._types())
+        self.assertFalse(json.loads(first.stdout)["exception"]["accepted"])
+        self.assertEqual(self._approve(attempt_id, "tests/test_a.py::one").returncode, 1)
+        second = self._approve(attempt_id, "tests/test_a.py::two")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        approvals = [e["approval_id"] for e in self._events() if e["type"] == "EXCEPTION_APPROVED"]
+        self.assertEqual(self._events()[-1]["approval_ids"], approvals)
+        self.assertEqual(len(approvals), 2)
+
+    def test_exception_is_refused_unless_the_attempt_is_a_clean_failure(self):
+        failing = ["tests/test_a.py::one", "ASSERTION_FAILURE", "a"]
+        scenarios = {
+            "pass": {"tests": [["tests/test_a.py::one", "PASS", None]]},
+            "build failure": {"tests": [failing], "build": "FAIL"},
+            "error": {"tests": [failing, ["tests/test_a.py::two", "ERROR", "import"]]},
+            "skipped": {"tests": [failing, ["tests/test_a.py::two", "SKIPPED", None]]},
+            "diagnostics": {"tests": [failing], "exit_code": 3},
+            "mutation": {"tests": [failing], "write": str(self.worktree / "new.txt")},
+            "incomplete discovery": {"tests": [failing], "report": {"discovery_complete": False}},
+        }
+        self._attach()
+        for label, scenario in scenarios.items():
+            with self.subTest(label):
+                self._use_adapter(**scenario)
+                result = self._baseline()
+                attempt_id = json.loads(result.stdout)["baseline"]["attempt_id"]
+                (self.worktree / "new.txt").unlink(missing_ok=True)
+                before = self._types()
+                refused = self._approve(attempt_id, "tests/test_a.py::one")
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertEqual(self._types(), before)
+
+    def test_exception_requires_an_existing_failing_test_reason_and_approval_flag(self):
+        attempt_id = self._failed_baseline(
+            ["tests/test_a.py::one", "ASSERTION_FAILURE", "a"],
+            ["tests/test_a.py::ok", "PASS", None],
+        )
+        before = self._types()
+        refused = [
+            self._approve(attempt_id, "tests/test_a.py::ok"),
+            self._approve(attempt_id, "tests/test_a.py::absent"),
+            self._approve("00000000-0000-4000-8000-000000000000", "tests/test_a.py::one"),
+            self._approve(attempt_id, "tests/test_a.py::one", approve=False),
+            self._approve(attempt_id, "tests/test_a.py::one", reason="  "),
+        ]
+        self.assertEqual([r.returncode for r in refused], [1, 1, 1, 2, 2])
+        self.assertEqual(self._types(), before)
+
+    def test_exception_is_refused_after_head_or_worktree_change(self):
+        attempt_id = self._failed_baseline(["tests/test_a.py::one", "ASSERTION_FAILURE", "a"])
+        (self.worktree / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        self.assertEqual(self._approve(attempt_id, "tests/test_a.py::one").returncode, 1)
+        (self.worktree / "dirty.txt").unlink()
+        self._git(
+            self.worktree, "-c", "user.name=x", "-c", "user.email=x@example.invalid",
+            "commit", "--allow-empty", "--quiet", "-m", "moved",
+        )
+
+        refused = self._approve(attempt_id, "tests/test_a.py::one")
+
+        self.assertEqual(refused.returncode, 1)
+        self.assertNotIn("EXCEPTION_APPROVED", self._types())
+
+    def test_replay_rejects_altered_exception_evidence(self):
+        attempt_id = self._failed_baseline(["tests/test_a.py::one", "ASSERTION_FAILURE", "a"])
+        self.assertEqual(self._approve(attempt_id, "tests/test_a.py::one").returncode, 0)
+        report = self.job_dir / "gate" / attempt_id / "gate-report.json"
+
+        def edit_approval(change):
+            def edit(events):
+                change(next(e for e in events if e["type"] == "EXCEPTION_APPROVED"))
+            return edit
+
+        def edit_accepted(change):
+            def edit(events):
+                change(next(e for e in events if e["type"] == "BASELINE_ACCEPTED"))
+            return edit
+
+        tampers = {
+            "fingerprint": edit_approval(lambda e: e["fingerprint"].update(sha256="0" * 64)),
+            "evidence": edit_approval(lambda e: e["fingerprint"].update(evidence="other")),
+            "category": edit_approval(lambda e: e.update(category="error")),
+            "test": edit_approval(lambda e: e.update(test_id="tests/test_a.py::two")),
+            "report hash": edit_approval(lambda e: e.update(report_sha256="0" * 64)),
+            "candidate": edit_approval(lambda e: e.update(candidate_sha="0" * 40)),
+            "environment": edit_approval(lambda e: e.update(environment_sha256="0" * 64)),
+            "extra field": edit_approval(lambda e: e.update(extra=1)),
+            "reason": edit_approval(lambda e: e.update(reason="")),
+            "unknown approval": edit_accepted(lambda e: e.update(approval_ids=["x"])),
+            "no approvals": edit_accepted(lambda e: e.update(approval_ids=[])),
+            "pass disposition": edit_accepted(lambda e: e.update(disposition="PASS")),
+        }
+        original = (self.job_dir / "events.jsonl").read_bytes()
+        for label, tamper in tampers.items():
+            with self.subTest(label):
+                self._rewrite_events(tamper)
+                self.assertEqual(self._cli("job", "status", self.job_id).returncode, 2)
+                (self.job_dir / "events.jsonl").write_bytes(original)
+                self.assertEqual(self._cli("job", "status", self.job_id).returncode, 0)
+        report_bytes = report.read_bytes()
+        report.write_bytes(report_bytes + b"\n")
+        self.assertEqual(self._cli("job", "status", self.job_id).returncode, 2)
+        report.write_bytes(report_bytes)
+
+    def test_observed_pass_invalidates_the_exception(self):
+        attempt_id = self._failed_baseline(["tests/test_a.py::one", "ASSERTION_FAILURE", "a"])
+        self.assertEqual(self._approve(attempt_id, "tests/test_a.py::one").returncode, 0)
+        approval_id = self._events()[-2]["approval_id"]
+        self._use_adapter(tests=[["tests/test_a.py::one", "PASS", None]])
+
+        result = self._baseline()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self._types()[-4:],
+            ["BASELINE_STARTED", "BASELINE_COMPLETED", "EXCEPTION_INVALIDATED", "BASELINE_ACCEPTED"],
+        )
+        completed, invalidated, accepted = self._events()[-3:]
+        self.assertEqual(
+            {key: invalidated[key] for key in (
+                "approval_id", "observed_attempt_id", "observed_report_sha256", "test_id",
+            )},
+            {
+                "approval_id": approval_id,
+                "observed_attempt_id": completed["attempt_id"],
+                "observed_report_sha256": completed["report_sha256"],
+                "test_id": "tests/test_a.py::one",
+            },
+        )
+        self.assertEqual((accepted["disposition"], accepted["approval_ids"]), ("PASS", []))
+        self.assertEqual(self._approve(attempt_id, "tests/test_a.py::one").returncode, 1)
+        self.assertEqual(self._cli("job", "status", self.job_id).returncode, 0)
+
+    def test_new_attempt_needs_a_fresh_approval_and_ignores_the_old_one(self):
+        first = self._failed_baseline(["tests/test_a.py::one", "ASSERTION_FAILURE", "a"])
+        self.assertEqual(self._approve(first, "tests/test_a.py::one").returncode, 0)
+        old_id = self._events()[-2]["approval_id"]
+        self._use_adapter(tests=[["tests/test_a.py::one", "ASSERTION_FAILURE", "changed"]])
+        second = json.loads(self._baseline().stdout)["baseline"]["attempt_id"]
+        self.assertNotIn("EXCEPTION_INVALIDATED", self._types())
+        self.assertEqual(self._approve(first, "tests/test_a.py::one").returncode, 1)
+
+        result = self._approve(second, "tests/test_a.py::one")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        accepted = self._events()[-1]
+        self.assertEqual(accepted["attempt_id"], second)
+        self.assertNotIn(old_id, accepted["approval_ids"])
+        self.assertEqual(len(accepted["approval_ids"]), 1)
+        self.assertEqual(self._cli("job", "status", self.job_id).returncode, 0)
+
+    def test_historical_m1_jobs_cannot_approve_exceptions(self):
+        events_path = self.job_dir / "events.jsonl"
+        event = json.loads(events_path.read_text(encoding="utf-8"))
+        event.pop("workflow_version")
+        events_path.write_text(json.dumps(event, sort_keys=True) + "\n", encoding="utf-8")
+        before = events_path.read_bytes()
+
+        result = self._approve("00000000-0000-4000-8000-000000000000", "t")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(events_path.read_bytes(), before)
+
     def test_historical_m1_jobs_have_no_baseline(self):
         events_path = self.job_dir / "events.jsonl"
         event = json.loads(events_path.read_text(encoding="utf-8"))

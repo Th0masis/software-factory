@@ -1129,6 +1129,8 @@ def _read_event_log(path, job_id):
                 "BASELINE_STARTED",
                 "BASELINE_COMPLETED",
                 "BASELINE_ACCEPTED",
+                "EXCEPTION_APPROVED",
+                "EXCEPTION_INVALIDATED",
             }:
                 from .baseline import validate_baseline_event
 

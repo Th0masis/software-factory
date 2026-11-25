@@ -2,7 +2,47 @@
 
 - **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
 - **Branch:** `feat/baseline-feature-validation`.
-- **Scope:** Slices 1-3 only; the remaining workflow is not implemented.
+- **Scope:** Slices 1-4 only; the remaining workflow is not implemented.
+
+## Slice 4 - Exceptions
+
+- `factory job baseline approve-exception JOB_ID --attempt ID --test TEST_ID --reason TEXT
+  --approve` (`factory/baseline.py::approve_exception`). Missing `--approve`, empty reason or
+  empty local actor (`getpass.getuser()`) exits 2; any other refusal exits 1 and writes no event.
+- Eligible only for the **latest** attempt that is a *clean* FAIL: verdict FAIL, no diagnostics,
+  complete discovery, every test PASS or ASSERTION_FAILURE (ERROR/SKIPPED/NOT_EXECUTED block),
+  every failing required check is a test-kind check with `runner_completed` true and at least one
+  attributed assertion failure (build/other required failures block). Stricter than the contract
+  text: a mixed attempt is refused at approval time, not only at acceptance.
+- Preflight reuses `_prepare_attempt`: clean worktree, approved adapter revision, HEAD,
+  environment hash and adapter revision must still equal the attempt's `BASELINE_STARTED`.
+- `EXCEPTION_APPROVED` (top-level fields, job data unchanged): `approval_id`, `attempt_id`,
+  `report_sha256`, `candidate_sha`, `environment_sha256`, `test_id`, `category`, `fingerprint`
+  `{version: 1, sha256, evidence, normalized_evidence}`. The human reason is the event `reason`,
+  the local actor the event `actor`, the timestamp the event `ts`. Fingerprint v1: CRLF/CR -> LF,
+  then exact `job.worktree_path` -> `<WORKTREE>`, UTF-8 SHA-256 (recomputed on replay).
+- When every failing test of the attempt has its own approval, the same command appends
+  `BASELINE_ACCEPTED` with `disposition: PASS_WITH_EXCEPTION` and `approval_ids` (event order).
+  Output is under `exception` (exit 0); the attempt and its report stay `FAIL`.
+- `EXCEPTION_INVALIDATED` (`approval_id`, `observed_attempt_id`, `observed_report_sha256`,
+  `test_id`) is appended by `run_baseline` after a later attempt without diagnostics observes
+  that test as PASS, before any `BASELINE_ACCEPTED`. An approval bound to a superseded attempt is
+  otherwise simply unusable (acceptance requires the approval's attempt to be the accepted one).
+- Replay (`validate_baseline_event`) validates both new events and the extended
+  `BASELINE_ACCEPTED` (PASS needs no approvals; PASS_WITH_EXCEPTION needs approvals covering
+  exactly the failing tests, a clean report, FAIL completion).
+- Slice 3 reports gain `runner_completed` per check (exit code in the approved
+  `completed_exit_codes`); a report without it is never eligible.
+- **Not implemented / decisions to revisit:** `--observed-attempt` (Gate recurrence, slice 9) is
+  not accepted; each baseline attempt is an independent baseline, so a fresh approval after a
+  new attempt needs no observed attempt. Current-HEAD/environment comparison against the accepted
+  candidate is a command-time check; slice 5 (G0) must repeat it. Approval records are local
+  journal events (actor is not authenticated).
+- **Verification:** RED = missing command (14 of 18 tests failing in `tests/test_baseline.py`).
+  GREEN: 18 tests (9 new: approval + fingerprint, per-test approval, refusals, input checks,
+  HEAD/worktree change, replay tamper, PASS invalidation, fresh approval, M1). Full
+  `uv run --python 3.14 python -m unittest discover -s tests`: 166 tests OK, 1 skip (WinError 1314),
+  938 s; `compileall` and `git -c core.whitespace=cr-at-eol diff --check` passed. No real agent.
 
 ## Slice 3 - Baseline (PASS only)
 

@@ -30,6 +30,7 @@ from .job import (
     _job_location,
     _job_lock,
     _load_model,
+    _read_event_log,
     _read_job_contents,
     _reject_json_constant,
     _run_git,
@@ -70,7 +71,24 @@ EVENT_FIELDS = {
         "disposition",
         "approval_ids",
     },
+    "EXCEPTION_APPROVED": {
+        "approval_id",
+        "attempt_id",
+        "report_sha256",
+        "candidate_sha",
+        "environment_sha256",
+        "test_id",
+        "category",
+        "fingerprint",
+    },
+    "EXCEPTION_INVALIDATED": {
+        "approval_id",
+        "observed_attempt_id",
+        "observed_report_sha256",
+        "test_id",
+    },
 }
+FINGERPRINT_KEYS = {"version", "sha256", "evidence", "normalized_evidence"}
 REQUEST_KEYS = {
     "schema_version",
     "job_id",
@@ -372,6 +390,149 @@ def _request_hash(request):
     return _sha256(_canonical({k: v for k, v in request.items() if k != "request_sha256"}))
 
 
+def _fingerprint(evidence, worktree_root):
+    normalized = (
+        evidence.replace("\r\n", "\n").replace("\r", "\n").replace(worktree_root, "<WORKTREE>")
+    )
+    return {
+        "version": 1,
+        "sha256": _sha256(normalized.encode("utf-8")),
+        "evidence": evidence,
+        "normalized_evidence": normalized,
+    }
+
+
+def _waivable_failures(report):
+    """Return the assertion failures of a clean failed attempt, or raise ValueError."""
+    if (
+        report.get("verdict") != "FAIL"
+        or report.get("diagnostics") != []
+        or report.get("discovery", {}).get("complete") is not True
+    ):
+        raise ValueError("the attempt is not a clean failure")
+    tests = report["tests"]
+    if any(test["outcome"] not in {"PASS", "ASSERTION_FAILURE"} for test in tests):
+        raise ValueError("the attempt has a failure that cannot be waived")
+    failures = [test for test in tests if test["outcome"] == "ASSERTION_FAILURE"]
+    for check in report["checks"]:
+        if check["status"] == "PASS" or not check["required"]:
+            continue
+        if (
+            check["kind"] != "test"
+            or check["status"] != "FAIL"
+            or check.get("runner_completed") is not True
+            or not any(test["check_id"] == check["id"] for test in failures)
+        ):
+            raise ValueError(f"required check {check['id']} failed without per-test evidence")
+    if not failures:
+        raise ValueError("the attempt has no assertion failure to waive")
+    return failures
+
+
+def _load_report(directory, report_sha256, job_id):
+    content = _read_regular(directory / "gate-report.json", ConfigurationError)
+    _expect(_sha256(content) == report_sha256, job_id, "report hash")
+    return _parse_json(content, ConfigurationError, "report")
+
+
+def _validate_exception_event(job_dir, events, event, job):
+    job_id = job.job_id
+    approvals = [item for item in events if item["type"] == "EXCEPTION_APPROVED"]
+    if event["type"] == "EXCEPTION_INVALIDATED":
+        approval = next(
+            (item for item in approvals if item["approval_id"] == event["approval_id"]), None
+        )
+        observed_id = event["observed_attempt_id"]
+        observed = next(
+            (
+                item
+                for item in events
+                if item["type"] == "BASELINE_COMPLETED" and item["attempt_id"] == observed_id
+            ),
+            None,
+        )
+        _expect(
+            approval is not None
+            and observed is not None
+            and observed_id != approval["attempt_id"]
+            and events.index(observed) > events.index(approval)
+            and event["test_id"] == approval["test_id"]
+            and event["observed_report_sha256"] == observed["report_sha256"]
+            and all(
+                item["type"] != "EXCEPTION_INVALIDATED"
+                or item["approval_id"] != event["approval_id"]
+                for item in events
+            ),
+            job_id,
+            "exception invalidation",
+        )
+        report = _load_report(
+            _attempt_dir(job_dir, observed_id, job_id), observed["report_sha256"], job_id
+        )
+        results = [test for test in report["tests"] if test["id"] == event["test_id"]]
+        _expect(
+            report["diagnostics"] == []
+            and len(results) == 1
+            and results[0]["outcome"] == "PASS",
+            job_id,
+            "observed pass",
+        )
+        return
+
+    attempt_id = event["attempt_id"]
+    directory = _attempt_dir(job_dir, attempt_id, job_id)
+    starts = [item for item in events if item["type"] == "BASELINE_STARTED"]
+    completed = next(
+        (
+            item
+            for item in events
+            if item["type"] == "BASELINE_COMPLETED" and item["attempt_id"] == attempt_id
+        ),
+        None,
+    )
+    fingerprint = event["fingerprint"]
+    _expect(
+        starts
+        and starts[-1]["attempt_id"] == attempt_id
+        and completed is not None
+        and completed["verdict"] == "FAIL"
+        and all(
+            item["type"] != "BASELINE_ACCEPTED" or item["attempt_id"] != attempt_id
+            for item in events
+        )
+        and isinstance(event["approval_id"], str)
+        and str(_uuid(event["approval_id"])) == event["approval_id"]
+        and all(item["approval_id"] != event["approval_id"] for item in approvals)
+        and all(
+            item["attempt_id"] != attempt_id or item["test_id"] != event["test_id"]
+            for item in approvals
+        )
+        and event["report_sha256"] == completed["report_sha256"]
+        and event["candidate_sha"] == completed["candidate_sha"]
+        and event["environment_sha256"] == starts[-1]["environment_sha256"]
+        and isinstance(event["actor"], str)
+        and event["actor"].strip() != ""
+        and isinstance(event["reason"], str)
+        and event["reason"].strip() != ""
+        and isinstance(fingerprint, dict)
+        and set(fingerprint) == FINGERPRINT_KEYS,
+        job_id,
+        "exception approval",
+    )
+    try:
+        failures = _waivable_failures(_load_report(directory, completed["report_sha256"], job_id))
+    except (ValueError, KeyError, TypeError) as error:
+        raise ConfigurationError(f"invalid baseline exception for job {job_id}: {error}") from error
+    matching = [test for test in failures if test["id"] == event["test_id"]]
+    _expect(
+        len(matching) == 1
+        and event["category"] == matching[0]["failure"]["category"]
+        and fingerprint == _fingerprint(matching[0]["failure"]["evidence"], job.worktree_path),
+        job_id,
+        "exception evidence",
+    )
+
+
 def validate_baseline_event(job_dir, events, event, event_job, job, workflow_version):
     job_id = job.job_id
     kind = event["type"]
@@ -384,6 +545,9 @@ def validate_baseline_event(job_dir, events, event, event_job, job, workflow_ver
         job_id,
         f"{kind} event",
     )
+    if kind in {"EXCEPTION_APPROVED", "EXCEPTION_INVALIDATED"}:
+        _validate_exception_event(job_dir, events, event, job)
+        return
     attempt_id = event["attempt_id"]
     directory = _attempt_dir(job_dir, attempt_id, job_id)
     starts = [item for item in events if item["type"] == "BASELINE_STARTED"]
@@ -460,15 +624,32 @@ def validate_baseline_event(job_dir, events, event, event_job, job, workflow_ver
     completed = completions.get(attempt_id)
     _expect(
         completed is not None
-        and completed["verdict"] == "PASS"
         and all(item["type"] != "BASELINE_ACCEPTED" or item["attempt_id"] != attempt_id
                 for item in events)
         and event["report_sha256"] == completed["report_sha256"]
         and event["candidate_sha"] == completed["candidate_sha"]
-        and event["disposition"] == "PASS"
-        and event["approval_ids"] == [],
+        and event["disposition"] in {"PASS", "PASS_WITH_EXCEPTION"}
+        and completed["verdict"] == ("PASS" if event["disposition"] == "PASS" else "FAIL"),
         job_id,
         "acceptance event",
+    )
+    approvals = [
+        item
+        for item in events
+        if item["type"] == "EXCEPTION_APPROVED" and item["attempt_id"] == attempt_id
+    ]
+    if event["disposition"] == "PASS":
+        _expect(event["approval_ids"] == [] and not approvals, job_id, "acceptance event")
+        return
+    try:
+        failures = _waivable_failures(_load_report(directory, event["report_sha256"], job_id))
+    except (ValueError, KeyError, TypeError) as error:
+        raise ConfigurationError(f"invalid baseline acceptance for job {job_id}: {error}") from error
+    _expect(
+        sorted(item["test_id"] for item in approvals) == sorted(test["id"] for test in failures)
+        and event["approval_ids"] == [item["approval_id"] for item in approvals],
+        job_id,
+        "exception coverage",
     )
 
 
@@ -645,16 +826,18 @@ def run_baseline(factory_root, job_id, automatic=False):
         except FactoryError as error:
             diagnostics.append(f"cannot verify the environment after the attempt: {error}")
 
-        required = {check.id: check.required for check in adapter.config.checks}
+        configured = {check.id: check for check in adapter.config.checks}
         checks = tests = []
         if adapter_report is not None:
             checks = [
                 {
                     "id": check["id"],
                     "kind": check["kind"],
-                    "required": required[check["id"]],
+                    "required": configured[check["id"]].required,
                     "status": check["status"],
                     "exit_code": check["exit_code"],
+                    "runner_completed": check["exit_code"]
+                    in configured[check["id"]].completed_exit_codes,
                 }
                 for check in adapter_report["checks"]
             ]
@@ -728,6 +911,26 @@ def run_baseline(factory_root, job_id, automatic=False):
                 "verdict": verdict,
             },
         )
+        if not diagnostics:
+            _, events = _read_event_log(job_dir / "events.jsonl", job_id)
+            invalidated = {
+                item["approval_id"] for item in events if item["type"] == "EXCEPTION_INVALIDATED"
+            }
+            passing = {test["id"] for test in tests if test["outcome"] == "PASS"}
+            for approval in [item for item in events if item["type"] == "EXCEPTION_APPROVED"]:
+                if approval["approval_id"] not in invalidated and approval["test_id"] in passing:
+                    current = _record_job_event(
+                        job_dir,
+                        current,
+                        "EXCEPTION_INVALIDATED",
+                        "Exception invalidated by an observed PASS",
+                        {
+                            "approval_id": approval["approval_id"],
+                            "observed_attempt_id": attempt_id,
+                            "observed_report_sha256": report_sha256,
+                            "test_id": approval["test_id"],
+                        },
+                    )
         if passed:
             current = _record_job_event(
                 job_dir,
@@ -754,5 +957,112 @@ def run_baseline(factory_root, job_id, automatic=False):
                 "report_sha256": report_sha256,
                 "discovered_test_count": len(tests),
                 "diagnostics": diagnostics,
+            },
+        }
+
+
+def approve_exception(factory_root, job_id, attempt_id, test_id, reason, approved):
+    if not approved:
+        raise ConfigurationError("exception approval requires explicit --approve")
+    reason = reason.strip()
+    actor = getpass.getuser().strip()
+    if not reason or not actor:
+        raise ConfigurationError("exception approval requires a local actor and a reason")
+    job_id, job_dir = _job_location(factory_root, job_id)
+    factory_root = factory_root.resolve()
+    with _job_lock(job_dir):
+        current = _read_job_contents(job_dir, job_id)
+        _, _, adapter, _, environment, head = _prepare_attempt(factory_root, job_id, current)
+        job, events = _read_event_log(job_dir / "events.jsonl", job_id)
+        starts = [item for item in events if item["type"] == "BASELINE_STARTED"]
+        started = starts[-1] if starts else None
+        if started is None or started["attempt_id"] != attempt_id:
+            raise FactoryError("exception must reference the latest baseline attempt")
+        completed = next(
+            (
+                item
+                for item in events
+                if item["type"] == "BASELINE_COMPLETED" and item["attempt_id"] == attempt_id
+            ),
+            None,
+        )
+        if completed is None or completed["verdict"] != "FAIL":
+            raise FactoryError("exception requires a completed failed baseline attempt")
+        if any(
+            item["type"] == "BASELINE_ACCEPTED" and item["attempt_id"] == attempt_id
+            for item in events
+        ):
+            raise FactoryError("baseline attempt is already accepted")
+        if (
+            head != started["candidate_sha"]
+            or adapter.revision_id != started["adapter_revision_id"]
+            or _sha256(_canonical(environment)) != started["environment_sha256"]
+        ):
+            raise FactoryError("HEAD, adapter or environment changed since the baseline attempt")
+        directory = _attempt_dir(job_dir, attempt_id, job_id)
+        try:
+            failures = _waivable_failures(
+                _load_report(directory, completed["report_sha256"], job_id)
+            )
+        except (ValueError, KeyError, TypeError) as error:
+            raise FactoryError(f"baseline attempt is not eligible for exceptions: {error}") from error
+        matching = [test for test in failures if test["id"] == test_id]
+        if len(matching) != 1:
+            raise FactoryError("test is not an executed assertion failure of the attempt")
+        approvals = [
+            item
+            for item in events
+            if item["type"] == "EXCEPTION_APPROVED" and item["attempt_id"] == attempt_id
+        ]
+        if any(item["test_id"] == test_id for item in approvals):
+            raise FactoryError("test already has an exception for this attempt")
+
+        approval_id = str(uuid4())
+        current = _record_job_event(
+            job_dir,
+            current,
+            "EXCEPTION_APPROVED",
+            reason,
+            {
+                "approval_id": approval_id,
+                "attempt_id": attempt_id,
+                "report_sha256": completed["report_sha256"],
+                "candidate_sha": started["candidate_sha"],
+                "environment_sha256": started["environment_sha256"],
+                "test_id": test_id,
+                "category": matching[0]["failure"]["category"],
+                "fingerprint": _fingerprint(matching[0]["failure"]["evidence"], job.worktree_path),
+            },
+        )
+        approval_ids = [item["approval_id"] for item in approvals] + [approval_id]
+        pending = sorted(
+            {test["id"] for test in failures}
+            - {item["test_id"] for item in approvals}
+            - {test_id}
+        )
+        if not pending:
+            current = _record_job_event(
+                job_dir,
+                current,
+                "BASELINE_ACCEPTED",
+                "Initial baseline accepted with exceptions",
+                {
+                    "attempt_id": attempt_id,
+                    "report_sha256": completed["report_sha256"],
+                    "candidate_sha": started["candidate_sha"],
+                    "disposition": "PASS_WITH_EXCEPTION",
+                    "approval_ids": approval_ids,
+                },
+            )
+        return {
+            **current,
+            "exception": {
+                "approval_id": approval_id,
+                "attempt_id": attempt_id,
+                "test_id": test_id,
+                "accepted": not pending,
+                "disposition": "PASS_WITH_EXCEPTION" if not pending else None,
+                "approval_ids": approval_ids,
+                "pending_test_ids": pending,
             },
         }
