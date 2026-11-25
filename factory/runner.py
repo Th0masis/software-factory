@@ -162,6 +162,11 @@ def _validate_profile(role, profile, config):
         raise ConfigurationError("profile must be a validated runner profile")
     if role != profile.agent or profile not in config.profiles.values():
         raise ConfigurationError("role and profile must match a configured profile")
+    if any(
+        not tool or any(character in tool for character in "\0\r\n")
+        for tool in profile.deny_tools
+    ):
+        raise ConfigurationError("tool permissions must be non-empty single-line values")
 
 
 def _validate_runner_config(config):
@@ -473,7 +478,7 @@ def _prepare_command(
             "--allow-tool",
             *config.runner.allow_tools,
             "--deny-tool",
-            *config.runner.deny_tools,
+            *dict.fromkeys([*config.runner.deny_tools, *profile.deny_tools]),
         ]
     )
     if config.runner.secret_env_vars:

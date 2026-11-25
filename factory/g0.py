@@ -218,6 +218,15 @@ def approve_g0(factory_root, job_id, spec_path, scope_path):
         return {**result, "g0": details}
 
 
+def _current_g0(factory_root, job_id, current, events):
+    g0, valid = _g0_status(events)
+    if g0 is None or not valid or current["job"]["state"] != "SPEC_APPROVED":
+        raise FactoryError("G0 is missing or invalidated by a later baseline attempt")
+    started, _, _ = _last_baseline(events)
+    _require_unchanged(factory_root, job_id, current, started)
+    return g0
+
+
 def require_current_g0(factory_root, job_id):
     """Return the latest G0 event if it is still valid against HEAD and the environment."""
     job_id, job_dir = _job_location(factory_root, job_id)
@@ -225,12 +234,7 @@ def require_current_g0(factory_root, job_id):
     with _job_lock(job_dir):
         current = _read_job_contents(job_dir, job_id)
         _, events = _read_event_log(job_dir / "events.jsonl", job_id)
-        g0, valid = _g0_status(events)
-        if g0 is None or not valid or current["job"]["state"] != "SPEC_APPROVED":
-            raise FactoryError("G0 is missing or invalidated by a later baseline attempt")
-        started, _, _ = _last_baseline(events)
-        _require_unchanged(factory_root, job_id, current, started)
-        return g0
+        return _current_g0(factory_root, job_id, current, events)
 
 
 def validate_g0_event(job_dir, events, event, event_job, job, workflow_version):

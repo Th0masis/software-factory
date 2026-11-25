@@ -6,6 +6,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from .adapter import approve_project_checks, propose_project_checks
+from .author import restart_test_author
 from .baseline import approve_exception, run_baseline
 from .gate import evaluate_gate
 from .job import (
@@ -94,6 +95,12 @@ def _parser():
     baseline_exception.add_argument("--test", required=True)
     baseline_exception.add_argument("--reason", required=True)
     baseline_exception.add_argument("--approve", action="store_true")
+    author = job_commands.add_parser("test-author")
+    author_commands = author.add_subparsers(dest="author_command", required=True)
+    author_restart = author_commands.add_parser("restart")
+    author_restart.add_argument("job_id")
+    author_restart.add_argument("--discard-manifest", required=True, type=Path)
+    author_restart.add_argument("--approve", action="store_true")
     return parser
 
 
@@ -163,6 +170,12 @@ def main(argv=None):
                     args.reason,
                     args.approve,
                 )
+        elif args.job_command == "test-author":
+            result = {
+                "test_author": restart_test_author(
+                    Path.cwd(), args.job_id, args.discard_manifest, args.approve
+                )
+            }
         elif args.job_command == "worktree":
             if args.worktree_command == "attach":
                 result = attach_worktree(Path.cwd(), args.job_id, args.branch)
@@ -185,5 +198,8 @@ def main(argv=None):
     print(json.dumps(result, sort_keys=True))
     baseline = result.get("baseline") if isinstance(result, dict) else None
     if baseline and baseline["status"] == "COMPLETED" and baseline["verdict"] != "PASS":
+        return 1
+    author_run = result.get("test_author") if isinstance(result, dict) else None
+    if author_run and author_run["outcome"] != "OK":
         return 1
     return 0

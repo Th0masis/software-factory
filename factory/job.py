@@ -72,6 +72,7 @@ class RunnerProfile(BaseModel):
     effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
     context: Literal["default", "long_context"]
     max_ai_credits: int
+    deny_tools: list[str] = []
 
     @field_validator("agent", "model")
     @classmethod
@@ -97,6 +98,7 @@ class FactoryConfig(BaseModel):
     runner: RunnerConfig = RunnerConfig()
     gate: GateConfig = GateConfig()
     profiles: dict[str, RunnerProfile] = {}
+    test_author_profile: str | None = None
 
     @field_validator("jobs_dir", "worktrees_dir", "projects_dir")
     @classmethod
@@ -1147,6 +1149,16 @@ def _read_event_log(path, job_id):
                 validate_g0_event(
                     path.parent, events, event, event_job, job, workflow_version
                 )
+            elif event["type"] in {
+                "TEST_AUTHOR_STARTED",
+                "TEST_AUTHOR_COMPLETED",
+                "G1_APPROVED",
+            }:
+                from .author import validate_author_event
+
+                validate_author_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
             else:
                 raise ConfigurationError(f"invalid event type for job {job_id}")
         job = event_job
@@ -1310,9 +1322,15 @@ def register_spec(factory_root, job_id, spec_path, approved, scope_path=None):
             "workflow_version"
         )
     if workflow_version == 2:
+        from .author import run_test_author
         from .g0 import approve_g0
 
-        return approve_g0(Path(factory_root), job_id, spec_path, scope_path)
+        result = approve_g0(Path(factory_root), job_id, spec_path, scope_path)
+        try:
+            result["test_author"] = run_test_author(Path(factory_root), job_id)
+        except (ConfigurationError, FactoryError, OSError) as error:
+            result["test_author"] = {"outcome": "NOT_STARTED", "message": str(error)}
+        return result
     if scope_path is not None:
         raise ConfigurationError("--scope applies only to workflow 2 jobs")
 
@@ -1429,6 +1447,16 @@ def register_tests(factory_root, job_id, manifest_path, approved):
     if not approved:
         raise ConfigurationError("test registration requires explicit --approve")
 
+    _, workflow_dir = _job_location(factory_root, job_id)
+    with _job_lock(workflow_dir):
+        workflow_version = _read_job_contents(workflow_dir, workflow_dir.name).get(
+            "workflow_version"
+        )
+    if workflow_version == 2:
+        from .author import approve_g1
+
+        return approve_g1(Path(factory_root), job_id, manifest_path, approved)
+
     source_path = Path(manifest_path)
     if source_path.is_symlink():
         raise ConfigurationError("test manifest path must not be a symlink")
@@ -1447,10 +1475,6 @@ def register_tests(factory_root, job_id, manifest_path, approved):
     with _job_lock(job_dir):
         current = _read_job_contents(job_dir, job_id)
         job = JobRecord.model_validate(current["job"])
-        if current.get("workflow_version") == 2:
-            raise ConfigurationError(
-                "workflow 2 test registration requires the Test Author and G1 stages"
-            )
         if job.state not in {"SPEC_APPROVED", "TESTS_WRITTEN"}:
             raise ConfigurationError(
                 "test registration requires SPEC_APPROVED or TESTS_WRITTEN"

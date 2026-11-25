@@ -236,6 +236,25 @@ class RunnerCommandTests(unittest.TestCase):
 
         self.assertNotIn("--max-ai-credits", command)
 
+    def test_build_command_appends_profile_deny_rules(self):
+        self.config["profiles"]["build-standard"]["deny_tools"] = ["shell(git commit)"]
+        self._write_config()
+        profile = RunnerProfile.model_validate(self.config["profiles"]["build-standard"])
+
+        command = self._build_command(profile=profile)
+
+        start = command.index("--deny-tool")
+        self.assertEqual(
+            command[start + 1:start + 4],
+            ["shell(git push)", "shell(git commit)", "--secret-env-vars"],
+        )
+
+        self.config["profiles"]["build-standard"]["deny_tools"] = ["shell(git\ncommit)"]
+        self._write_config()
+        invalid = RunnerProfile.model_validate(self.config["profiles"]["build-standard"])
+        with self.assertRaises(ConfigurationError):
+            self._build_command(profile=invalid)
+
     def test_build_command_rejects_role_not_in_configured_profile(self):
         with self.assertRaises(ConfigurationError):
             self._build_command(role="reviewer")

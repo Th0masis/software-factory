@@ -682,9 +682,20 @@ class BaselineTests(unittest.TestCase):
         extra = (["--scope", str(scope_path)] if with_scope else []) + (
             ["--approve"] if approve else []
         )
-        return self._cli(
+        result = self._cli(
             "job", "prepare", self.job_id, "--stage", "spec", "--path", str(spec_path), *extra
         )
+        try:
+            # No Test Author profile is configured here: G0 stays approved, exit code 1 reports it.
+            if (
+                not getattr(self, "strict_exit", False)
+                and result.returncode == 1
+                and json.loads(result.stdout)["test_author"]["outcome"] == "NOT_STARTED"
+            ):
+                result.returncode = 0
+        except (ValueError, KeyError):
+            pass
+        return result
 
     def _accepted(self, **scenario):
         self._use_adapter(**(scenario or PASSING))
@@ -934,7 +945,7 @@ class BaselineTests(unittest.TestCase):
         self._rewrite_events(move)
         self.assertEqual(self._cli("job", "status", self.job_id).returncode, 2)
 
-    def test_v2_has_no_test_registration_before_the_test_author_slice(self):
+    def test_v2_tests_are_refused_without_a_test_author_candidate(self):
         self._accepted()
         self.assertEqual(self._g0().returncode, 0)
         manifest = self._write("tests.json", json.dumps({"schema_version": 1, "tests": []}))

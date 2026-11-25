@@ -2,7 +2,71 @@
 
 - **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
 - **Branch:** `feat/baseline-feature-validation`.
-- **Scope:** Slices 1-5 only; the remaining workflow is not implemented.
+- **Scope:** Slices 1-6 only; the remaining workflow is not implemented.
+
+## Slice 6 - Test Author and G1
+
+- Configuration (decision A/A/A, accepted because the user was unavailable): `config.json`
+  `test_author_profile` names a profile in `profiles` (agent = role); `RunnerProfile.deny_tools`
+  (new, default empty) is appended to `runner.deny_tools` without duplicates and validated as
+  single-line; the Test Author profile MUST contain `shell(git commit)` or the session is not
+  started. Without a profile the session is `NOT_STARTED` (G0 stays). Other roles are unchanged.
+- `factory/author.py`. `job prepare --stage spec ... --approve` (v2) calls `approve_g0` and then
+  automatically `run_test_author` exactly once per G0 (full `_current_g0` drift check, clean
+  worktree at `job_base_sha`, `.factory` a real directory, `.factory/task.md` absent). The session
+  runs through `runner.run_agent` outside the job lock; the task file is removed afterwards only
+  when its bytes are still the Factory's (also on `KeyboardInterrupt`). Result is returned under
+  `test_author`; the CLI exits 1 when `outcome != OK` (`OK|BUDGET|TIMEOUT|ERROR|REJECTED|NOT_STARTED`).
+  G0 is durable in every case; no automatic retry.
+- Post-run candidate check (failure = `REJECTED`, work is left in place): HEAD == `job_base_sha`;
+  no tracked or staged change; the untracked non-ignored files (minus `.factory/task.md`) are
+  exactly the candidate; each path is a safe repo-relative POSIX path (no `\ * ? [ ] : " < > |`,
+  control characters, `.`/`..`/empty parts, `.git`, `.factory`), matches BOTH `test_paths` and
+  `allowed_paths`, is a regular non-symlink file and absent (also case-insensitively) from
+  `job_base_sha`. The final assistant message must be exactly one JSON object
+  `{schema_version: 2, tests: [{id, path, acceptance_criteria}]}`; ids unique, criteria known, from
+  one feature per test, every criterion covered, test paths == candidate paths.
+- Artifacts `jobs/<id>/test-author/<run-uuid>/`: `task.md` (snapshot), `manifest.json` (Factory
+  normalized: tests sorted by id, criteria sorted, `sha256` of the file per test, indent 2),
+  `candidate.diff` (`git diff --no-index --binary` per file against `/dev/null`); Runner artifacts
+  stay in `jobs/<id>/runs/<n>/` and are hashed in the event.
+- Events (job data unchanged, state stays `SPEC_APPROVED`): `TEST_AUTHOR_STARTED` (run_id, g0_id,
+  base_sha, profile, task_path/sha256, restart_of, discarded[]), `TEST_AUTHOR_COMPLETED` (run_id,
+  g0_id, outcome, run_dir, session_id, artifacts, manifest/diff path+sha256; the failure message
+  is the event `reason`). `G1_APPROVED` (single atomic event, data = job in `TESTS_WRITTEN`):
+  g0_id, run_id, manifest/diff path+sha256, `candidate_paths[{path,sha256}]`, `protected_matches`,
+  baseline attempt/report hashes, `job_base_sha`. Replay (`author.validate_author_event`, called
+  from `_read_event_log`) verifies binding to the derived-valid G0, run order (completion must
+  directly follow its start, restart only after a non-OK or interrupted run), all hashes, canonical
+  manifest re-parse and G1 ↔ completion equality.
+- G1: `factory job prepare JOB_ID --stage tests --path MANIFEST --approve` (v2 dispatch in
+  `register_tests`; the slice-5 guard is gone, M1 path unchanged). The supplied file must be
+  byte-identical to the stored Factory manifest of the last `OK` run (else exit 2); the worktree
+  must still equal the candidate exactly (HEAD, no tracked change, paths, hashes, regenerated diff
+  hash; else exit 1). G1 checks only the derived G0 validity, not the environment (the candidate
+  makes the worktree dirty, which `_prepare_attempt` forbids). `protected_matches` lists candidate
+  paths matching `.factory/protected.txt` at the base; approving the exact manifest approves them.
+- Restart: `factory job test-author restart JOB_ID --discard-manifest PATH --approve` with
+  `{schema_version: 2, files: [{path, sha256}]}` (may be empty). Allowed only from `SPEC_APPROVED`
+  when the last run for the G0 is non-OK, interrupted, or never launched. Everything is validated
+  before deleting: listed paths safe and in both scopes, regular untracked new files with matching
+  hashes (an already-missing listed file is tolerated, so an interrupted discard can be repeated),
+  HEAD == base, no tracked change, and no unlisted leftovers. Only listed files are removed via
+  `author._remove`; Git is never reset. A leftover `.factory/task.md` is never deleted (exit 2).
+- Tests: `tests/test_test_author.py` (41 fake-Runner tests): happy path, G1 pinning/refusals/
+  replay tamper, 21 rejection scenarios, Runner failures, interruption, restart (unsafe requests,
+  interrupted discard), protected matches, not-started cases; `tests/test_runner.py` profile
+  `deny_tools`; slice-5 tests in `tests/test_baseline.py` now accept G0 exit 1 with `NOT_STARTED`
+  (no profile configured there).
+- **RED:** the new tests failed first (`test_author_profile` / profile `deny_tools` rejected by
+  the config model, 43 errors). **GREEN:** full `discover -s tests`: 223 tests, 2 skips (symlink
+  privilege), 1295 s, one failure (restart with a pre-existing `.factory/task.md` hit the drift
+  check before the task-path check; order fixed, test rerun OK). `compileall` and
+  `git -c core.whitespace=cr-at-eol diff --check` passed. No real agent was run.
+- **Limits:** the post-run check is not an OS sandbox (ignored files are not inspected, an agent
+  could touch the main repository); actor is a local user name; restart has no liveness check of
+  a possibly still running session; "conventions" reach the agent only through the task text and
+  its own reading of existing tests; slice 7 (red-run, checkpoint) must consume `G1_APPROVED`.
 
 ## Slice 5 - G0 and acceptance criteria
 
