@@ -157,7 +157,7 @@ def main(argv=None):
                     sort_keys=True,
                 )
             )
-            return 0 if result.verdict == "PASS" else 1
+            return 0 if result.verdict in {"PASS", "PASS_WITH_EXCEPTION"} else 1
         elif args.job_command == "baseline":
             if args.baseline_command == "run":
                 result = run_baseline(Path.cwd(), args.job_id)

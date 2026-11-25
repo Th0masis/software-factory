@@ -1169,6 +1169,12 @@ def _read_event_log(path, job_id):
                 validate_red_event(
                     path.parent, events, event, event_job, job, workflow_version
                 )
+            elif event["type"] == "PLAN_APPROVED":
+                from .gate2 import validate_plan_event
+
+                validate_plan_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
             else:
                 raise ConfigurationError(f"invalid event type for job {job_id}")
         job = event_job
@@ -2277,6 +2283,15 @@ def register_slice_plan(factory_root, job_id, plan_path, init_script_path, appro
         raise ConfigurationError("slice plan registration requires explicit --approve")
     if init_script_path is None:
         raise ConfigurationError("slice plan registration requires --init-script")
+    _, workflow_dir = _job_location(factory_root, job_id)
+    with _job_lock(workflow_dir):
+        workflow_version = _read_job_contents(workflow_dir, workflow_dir.name).get(
+            "workflow_version"
+        )
+    if workflow_version == 2:
+        from .gate2 import approve_plan
+
+        return approve_plan(Path(factory_root), job_id, plan_path, init_script_path)
 
     def read_source(path, label):
         source = Path(path)

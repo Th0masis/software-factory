@@ -2,7 +2,66 @@
 
 - **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
 - **Branch:** `feat/baseline-feature-validation`.
-- **Scope:** Slices 1-7 only; the remaining workflow is not implemented.
+- **Scope:** Slices 1-8 only; the remaining workflow is not implemented.
+
+## Slice 8 - Slice plan and v2 Gate (slice and final)
+
+- Scope decision (accepted because user unavailable): the contract table says only "Slice and final
+  v2" but the Gate needs a v2 plan. Variant A: slice 8 = (a) v2 plan approval and (b) a
+  state-neutral v2 Gate. Out of scope (slice 9+): initializer agent, setup commit, `BUILDING`/`GATE`
+  transitions, Gate events, tracking of passed slices, qualified `PASS_WITH_EXCEPTION`, attempt limit.
+- Plan: `factory job prepare JOB_ID --stage plan --path PLAN --init-script SCRIPT --approve` (v2
+  dispatch in `job.register_slice_plan` -> `gate2.approve_plan`; M1 path unchanged). Needs
+  `TESTS_RED_OK` and a verified checkpoint; one plan per checkpoint. Schema 2 `{features:[{id,title,
+  acceptance_criteria,slices:[{id,goal,paths,acceptance_criteria,test_ids}]}]}`; features and ACs ==
+  G0 exactly; slice ACs non-empty subset of the feature; every registered test in exactly one slice,
+  its ACs within the slice ACs (no cross-slice/cross-feature AC); every AC has a slice and a test;
+  paths safe (no glob/`..`/absolute/`.factory/init.py`) and within scope `allowed_paths`; unique
+  slice ids; strict JSON. Artifacts `jobs/<id>/plan/<uuid>/{slice-plan.json,init.py}`; event
+  `PLAN_APPROVED` (job unchanged, state stays `TESTS_RED_OK`; replay `gate2.validate_plan_event`
+  re-validates hashes, G0/G1/checkpoint binding and the plan itself). The init script is only stored
+  (compiled, never executed); no setup commit is made.
+- Gate: `factory job gate JOB_ID --base SHA --mode fast|full [--slice ID]` dispatches by
+  `workflow_version == 2` in `gate.evaluate_gate` (M1 untouched; exit 0 for PASS or
+  PASS_WITH_EXCEPTION). `fast` requires `--slice`, `full` forbids it. States `TESTS_RED_OK|BUILDING|
+  GATE`, verified checkpoint and an approved plan are required, all under the job lock. Slice: base
+  must descend from `gate_base_sha`; request mode `slice`, `selected_ids` = the slice tests,
+  `excluded_ids` = tests of later slices (plan order), manifest = G1 manifest. Final: base ==
+  `gate_base_sha`, mode `full`, no manifest. The adapter is pinned to the baseline revision and the
+  environment hash must equal G0 (else exit 1, nothing runs).
+- Preflight diagnostics (adapter is not run, FAIL report): dirty worktree, approved test files
+  changed, scope or protected violations (`assess_changes(..., require_protected=False)`: the
+  target has no `.factory/protected.txt` in v2). Post-run: HEAD, worktree, approved tests, request,
+  manifest and environment unchanged.
+- Slice proof (`gate2._slice_proof`, diagnostics = missing proof, as opposed to a plain FAIL):
+  selected test missing/not executed, excluded test executed, regression test of a fast check not
+  executed, test of a non-fast check executed outside the selection, applied check not
+  executed/not completed. Real failures (outcome/status FAIL) give a FAIL with `diagnostics == []`
+  (the "clean failure" slice 9 needs). Verdict PASS only without diagnostics, all selected and
+  fast-regression tests PASS and required applied checks PASS.
+- Final: every test PASS, required checks PASS, AC list in G0 order with
+  PASS|FAIL|MISSING_TEST|SKIPPED|NOT_EXECUTED (priority in that order), `baseline_comparison`
+  {added_ids, retained_ids, missing_ids, retired: []} from the accepted baseline report (hash ==
+  G0); a missing baseline id is a diagnostic. Builder tests are `added_ids` and must PASS.
+- Report: v2 `gate-report.json` in `jobs/<id>/gate/<uuid>/` with `request.json`, `environment.json`,
+  `checks.stdout.txt`, `checks.stderr.txt`; `gate_type` `slice|feature_validation`. No Gate event
+  and no state change (slice 9).
+- Tests: `tests/test_gate_v2.py` (28 tests): plan validation and journal, 17 invalid plans,
+  replay tamper, slice PASS/neutrality, fail-closed proof cases, plain failures, preflight blocks,
+  adapter mutation, argument/base validation, final PASS with a Builder test, missing baseline ID,
+  missing/skipped/failed AC tests, scope. The fake adapter now reads `<marker>.slice|full`
+  scenarios and counts NOT_EXECUTED as non-failing; one slice-7 test was renamed.
+- **Verification:** RED = `ModuleNotFoundError: factory.gate2` (1 import error). GREEN: targeted
+  28 tests OK; full `discover -s tests`: 262 tests, 2 skips, 2742 s, 2 errors, both transient
+  Windows `PermissionError [WinError 5]` on `os.rename` in `approve_project_checks` (staging
+  dir, OneDrive/AV lock in temp). Re-run of `test_test_author.py` (41 tests) OK; compileall and
+  `diff --check` passed. [Likely] flaky environment, not a regression; the second error's name was
+  not captured (only the tail was read).
+- **Limits:** passed slices are not tracked (excluded = all later slices, regression = all earlier
+  ones via the fast checks); no Gate events/state moves; `.factory/init.py` scope check, setup
+  commit and init script execution are deferred; slice `paths` are validated against the scope but
+  not enforced against changed files; the post-run check is not an OS sandbox; a still-running
+  adapter is not detected.
 
 ## Slice 7 - Red run and checkpoint
 

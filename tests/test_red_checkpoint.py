@@ -323,7 +323,7 @@ class RedCheckpointTests(unittest.TestCase):
         self.assertNotIn("CHECKPOINT_COMPLETED", self._types())
         self.assertEqual(self._state(), "TESTS_RED_OK")
 
-    def test_initializer_and_plan_need_the_checkpoint_and_are_not_available_for_v2(self):
+    def test_initializer_and_plan_need_the_checkpoint_and_only_the_plan_is_available_for_v2(self):
         self._crash_before_commit()
         plan = self._write("plan.json", "{}")
         script = self._write("init.py", "pass\n")

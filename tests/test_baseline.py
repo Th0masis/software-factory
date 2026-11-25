@@ -36,6 +36,10 @@ if request["mode"] == "red":
         SCENARIO["tests"] = [
             [item, "ASSERTION_FAILURE", "assertion evidence"] for item in request["selected_ids"]
         ]
+if request["mode"] in ("slice", "full"):
+    mode_file = Path(SCENARIO["marker"] + "." + request["mode"])
+    if mode_file.exists():
+        SCENARIO.update(json.loads(mode_file.read_text(encoding="utf-8")))
 if SCENARIO.get("sleep"):
     time.sleep(SCENARIO["sleep"])
 if SCENARIO.get("write"):
@@ -54,7 +58,7 @@ for test_id, outcome, evidence in SCENARIO.get("tests", []):
     elif outcome == "ERROR":
         failure = {"category": "error", "evidence": evidence}
     tests.append({"id": test_id, "check_id": "unit", "outcome": outcome, "failure": failure})
-unit_passed = all(item["outcome"] == "PASS" for item in tests)
+unit_passed = all(item["outcome"] in ("PASS", "NOT_EXECUTED") for item in tests)
 report = {
     "schema_version": 2,
     "job_id": request["job_id"],

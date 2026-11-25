@@ -1,0 +1,737 @@
+import json
+import re
+import subprocess
+import time
+from pathlib import Path
+from uuid import uuid4
+
+from .adapter import (
+    _canonical,
+    _read_regular,
+    _sha256,
+    _write_new,
+    load_approved_adapter,
+    run_approved_adapter,
+)
+from .baseline import (
+    ADAPTER_REPORT_KEYS,
+    EVENT_KEYS,
+    _check_checks_and_tests,
+    _git_head,
+    _git_status,
+    _request_hash,
+    _timestamp,
+    _unique_ids,
+    _uuid,
+    _validate_adapter_report,
+    capture_environment,
+)
+from .g0 import _g0_status, _last_baseline, _read_input, parse_scope
+from .gate import (
+    GateResult,
+    _matches_path,
+    _validate_base_sha,
+    _validate_secret_env_vars,
+    assess_changes,
+)
+from .job import (
+    ConfigurationError,
+    FactoryConfig,
+    FactoryError,
+    JobRecord,
+    _job_location,
+    _job_lock,
+    _load_model,
+    _read_event_log,
+    _read_job_contents,
+    _reject_json_constant,
+    _strict_json_object,
+)
+from .red import (
+    _append_event,
+    _latest_g1,
+    _reject_job_paths,
+    _worktree,
+    require_verified_checkpoint,
+)
+
+PLAN_FIELDS = {
+    "checkpoint_id",
+    "g1_seq",
+    "g0_id",
+    "plan_path",
+    "plan_sha256",
+    "init_script_path",
+    "init_script_sha256",
+    "scope_sha256",
+    "spec_sha256",
+    "tests_sha256",
+}
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+FAILED = {"ASSERTION_FAILURE", "ERROR"}
+
+
+def _load_json(content, label):
+    try:
+        return json.loads(
+            content.decode("utf-8"),
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, RecursionError) as error:
+        raise ConfigurationError(f"invalid {label}: {error}") from error
+
+
+def _plan_bytes(plan):
+    return (json.dumps(plan, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _shape(value, keys, label):
+    if not isinstance(value, dict) or set(value) != keys:
+        raise ConfigurationError(f"{label} must contain exactly: {', '.join(sorted(keys))}")
+    return value
+
+
+def _names(value, label):
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(item, str) and ID.fullmatch(item) for item in value)
+        or len(set(value)) != len(value)
+    ):
+        raise ConfigurationError(f"{label} must be a non-empty list of unique IDs")
+    return value
+
+
+def _safe_path(path, allowed):
+    parts = path.split("/") if isinstance(path, str) else [""]
+    if (
+        not isinstance(path, str)
+        or any(character in path for character in "\\*?[]\0\r\n")
+        or path.startswith("/")
+        or (len(path) > 1 and path[1] == ":")
+        or any(part in {"", ".", ".."} for part in parts)
+        or path == ".factory/init.py"
+    ):
+        raise ConfigurationError(f"unsafe slice path: {path!r}")
+    if not any(_matches_path(pattern, path) for pattern in allowed):
+        raise ConfigurationError(f"slice path is outside the approved scope: {path}")
+
+
+def validate_plan(plan, features, tests, allowed):
+    """Validate a v2 slice plan against G0 features, G1 tests (id -> ACs) and the scope."""
+    _shape(plan, {"schema_version", "features"}, "slice plan")
+    if type(plan["schema_version"]) is not int or plan["schema_version"] != 2:
+        raise ConfigurationError("slice plan schema_version must be 2")
+    expected = {item["id"]: set(item["acceptance_criteria"]) for item in features}
+    if not isinstance(plan["features"], list) or sorted(
+        item.get("id") if isinstance(item, dict) else None for item in plan["features"]
+    ) != sorted(expected):
+        raise ConfigurationError("the plan must contain exactly the approved features")
+    owner = {}
+    slice_ids = set()
+    for feature in plan["features"]:
+        _shape(feature, {"id", "title", "acceptance_criteria", "slices"}, "plan feature")
+        criteria = set(_names(feature["acceptance_criteria"], "feature acceptance_criteria"))
+        if criteria != expected[feature["id"]] or not (
+            isinstance(feature["title"], str) and feature["title"].strip()
+        ):
+            raise ConfigurationError(f"feature {feature['id']} differs from the approved spec")
+        if not isinstance(feature["slices"], list) or not feature["slices"]:
+            raise ConfigurationError(f"feature {feature['id']} needs at least one slice")
+        covered = set()
+        proven = set()
+        for item in feature["slices"]:
+            _shape(
+                item,
+                {"id", "goal", "paths", "acceptance_criteria", "test_ids"},
+                "plan slice",
+            )
+            if (
+                not isinstance(item["id"], str)
+                or not ID.fullmatch(item["id"])
+                or item["id"] in slice_ids
+                or not (isinstance(item["goal"], str) and item["goal"].strip())
+            ):
+                raise ConfigurationError(f"invalid or duplicate slice: {item['id']!r}")
+            slice_ids.add(item["id"])
+            paths = item["paths"]
+            if not isinstance(paths, list) or not paths or len(set(paths)) != len(paths):
+                raise ConfigurationError(f"slice {item['id']} needs unique paths")
+            for path in paths:
+                _safe_path(path, allowed)
+            slice_criteria = set(_names(item["acceptance_criteria"], "slice acceptance_criteria"))
+            if not slice_criteria <= criteria:
+                raise ConfigurationError(f"slice {item['id']} uses criteria of another feature")
+            for test_id in _unique_list(item["test_ids"], "slice test_ids"):
+                if test_id not in tests or test_id in owner:
+                    raise ConfigurationError(
+                        f"test {test_id} is unregistered or assigned to more than one slice"
+                    )
+                if not tests[test_id] or not tests[test_id] <= slice_criteria:
+                    raise ConfigurationError(
+                        f"test {test_id} covers criteria outside slice {item['id']}"
+                    )
+                owner[test_id] = item["id"]
+                proven |= tests[test_id]
+            covered |= slice_criteria
+        if covered != criteria or proven != criteria:
+            raise ConfigurationError(
+                f"feature {feature['id']} has criteria without a slice or without a test"
+            )
+    if set(owner) != set(tests):
+        raise ConfigurationError("every registered test must belong to exactly one slice")
+
+
+def _unique_list(value, label):
+    try:
+        ids = _unique_ids(value, label)
+    except ValueError as error:
+        raise ConfigurationError(str(error)) from error
+    if not ids:
+        raise ConfigurationError(f"{label} must not be empty")
+    return ids
+
+
+def _inputs(job_dir, events):
+    g0, valid = _g0_status(events)
+    g1 = _latest_g1(events)
+    if g0 is None or not valid or g0["g0_id"] != g1["g0_id"]:
+        raise FactoryError("G0 is missing or invalidated by a later baseline attempt")
+    manifest = _read_regular(job_dir / g1["manifest_path"], ConfigurationError)
+    scope_bytes = _read_regular(job_dir / g0["scope_path"], ConfigurationError)
+    if _sha256(manifest) != g1["manifest_sha256"] or _sha256(scope_bytes) != g0["scope_sha256"]:
+        raise ConfigurationError("approved tests or scope changed")
+    tests = {
+        item["id"]: set(item["acceptance_criteria"]) for item in json.loads(manifest)["tests"]
+    }
+    return g0, g1, tests, parse_scope(scope_bytes)
+
+
+def approve_plan(factory_root, job_id, plan_path, init_script_path):
+    plan_content = _read_input(plan_path, "slice plan")
+    script_content = _read_input(init_script_path, "initializer script")
+    plan = _load_json(plan_content, "slice plan")
+    try:
+        compile(script_content.decode("utf-8"), ".factory/init.py", "exec")
+    except (SyntaxError, ValueError) as error:
+        raise ConfigurationError(f"initializer script is invalid Python: {error}") from error
+
+    job_id, job_dir = _job_location(factory_root, job_id)
+    factory_root = Path(factory_root).resolve()
+    with _job_lock(job_dir):
+        current = _read_job_contents(job_dir, job_id)
+        job = JobRecord.model_validate(current["job"])
+        _, events = _read_event_log(job_dir / "events.jsonl", job_id)
+        if job.state != "TESTS_RED_OK":
+            raise ConfigurationError("slice plan approval requires TESTS_RED_OK")
+        checkpoint = require_verified_checkpoint(factory_root, job_dir, current, events)
+        if any(
+            item["type"] == "PLAN_APPROVED" and item["seq"] > checkpoint["seq"]
+            for item in events
+        ):
+            raise FactoryError("a slice plan is already approved for this checkpoint")
+        g0, g1, tests, scope = _inputs(job_dir, events)
+        validate_plan(plan, g0["features"], tests, scope["allowed_paths"])
+
+        plan_id = str(uuid4())
+        root = _reject_job_paths(job_dir, "plan")
+        root.mkdir(exist_ok=True)
+        directory = root / plan_id
+        directory.mkdir()
+        stored = _plan_bytes(plan)
+        _write_new(directory / "slice-plan.json", stored)
+        _write_new(directory / "init.py", script_content)
+        details = {
+            "checkpoint_id": checkpoint["checkpoint_id"],
+            "g1_seq": g1["seq"],
+            "g0_id": g0["g0_id"],
+            "plan_path": f"plan/{plan_id}/slice-plan.json",
+            "plan_sha256": _sha256(stored),
+            "init_script_path": f"plan/{plan_id}/init.py",
+            "init_script_sha256": _sha256(script_content),
+            "scope_sha256": g0["scope_sha256"],
+            "spec_sha256": g0["spec_sha256"],
+            "tests_sha256": g1["manifest_sha256"],
+        }
+        updated = job.model_copy(update={"updated_at": _timestamp()})
+        persisted = _append_event(
+            job_dir, current, updated, "PLAN_APPROVED", "Slice plan approved", details
+        )
+        return {**persisted, "plan": details}
+
+
+def _check(condition, job_id, what):
+    if not condition:
+        raise ConfigurationError(f"invalid {what} for job {job_id}")
+
+
+def validate_plan_event(job_dir, events, event, event_job, job, workflow_version):
+    job_id = job.job_id
+    done = [item for item in events if item["type"] == "CHECKPOINT_COMPLETED"]
+    approvals = [item for item in events if item["type"] == "G1_APPROVED"]
+    g0, valid = _g0_status(events)
+    _check(
+        workflow_version == 2
+        and job.state == "TESTS_RED_OK"
+        and job.worktree_status == "attached"
+        and set(event) == EVENT_KEYS | PLAN_FIELDS
+        and bool(done)
+        and bool(approvals)
+        and done[-1]["seq"] > approvals[-1]["seq"]
+        and g0 is not None
+        and valid
+        and g0["g0_id"] == approvals[-1]["g0_id"]
+        and not any(
+            item["type"] == "PLAN_APPROVED" and item["seq"] > done[-1]["seq"]
+            for item in events
+        )
+        and event_job == job.model_copy(update={"updated_at": event_job.updated_at}),
+        job_id,
+        "plan event",
+    )
+    g1 = approvals[-1]
+    plan_path, script_path = event["plan_path"], event["init_script_path"]
+    match = (
+        re.fullmatch(r"plan/([0-9a-f-]{36})/slice-plan\.json", plan_path)
+        if isinstance(plan_path, str)
+        else None
+    )
+    _check(
+        match is not None
+        and str(_uuid(match[1])) == match[1]
+        and script_path == f"plan/{match[1]}/init.py"
+        and event["checkpoint_id"] == done[-1]["checkpoint_id"]
+        and event["g1_seq"] == g1["seq"]
+        and event["g0_id"] == g0["g0_id"]
+        and event["scope_sha256"] == g0["scope_sha256"]
+        and event["spec_sha256"] == g0["spec_sha256"]
+        and event["tests_sha256"] == g1["manifest_sha256"],
+        job_id,
+        "plan binding",
+    )
+    _reject_job_paths(job_dir, "plan", match[1])
+    stored = _read_regular(job_dir / plan_path, ConfigurationError)
+    script = _read_regular(job_dir / script_path, ConfigurationError)
+    _check(
+        _sha256(stored) == event["plan_sha256"]
+        and _sha256(script) == event["init_script_sha256"],
+        job_id,
+        "plan hash",
+    )
+    plan = _load_json(stored, "stored slice plan")
+    _check(stored == _plan_bytes(plan), job_id, "plan encoding")
+    _, _, tests, scope = _inputs(job_dir, events)
+    validate_plan(plan, g0["features"], tests, scope["allowed_paths"])
+
+
+def is_workflow_2(factory_root, job_id):
+    try:
+        _, job_dir = _job_location(factory_root, job_id)
+        first = (job_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()[0]
+        return json.loads(first).get("workflow_version") == 2
+    except (ConfigurationError, FactoryError, OSError, ValueError, IndexError, AttributeError):
+        return False
+
+
+def _slice_report(stdout, request, config):
+    try:
+        return _check_slice_report(stdout, request, config)
+    except (TypeError, KeyError, AttributeError) as error:
+        raise ValueError(f"malformed report: {error!r}") from error
+
+
+def _check_slice_report(stdout, request, config):
+    try:
+        report = json.loads(
+            stdout.decode("utf-8"),
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"adapter output is not exactly one JSON object: {error}") from error
+    if not isinstance(report, dict) or set(report) != ADAPTER_REPORT_KEYS:
+        raise ValueError("report fields are missing or unrecognized")
+    if type(report["schema_version"]) is not int or report["schema_version"] != 2:
+        raise ValueError("unsupported report schema")
+    for field in (
+        "job_id",
+        "attempt_id",
+        "mode",
+        "head_sha",
+        "request_sha256",
+        "manifest_sha256",
+    ):
+        if report[field] != request[field]:
+            raise ValueError(f"report {field} does not match the request")
+    if report["discovery_complete"] is not True:
+        raise ValueError("test discovery is incomplete")
+    if (
+        report["selected_ids"] != request["selected_ids"]
+        or report["excluded_ids"] != request["excluded_ids"]
+    ):
+        raise ValueError("report selection does not match the request")
+    discovered = _unique_ids(report["discovered_ids"], "discovered_ids")
+    return _check_checks_and_tests(report, config, discovered)
+
+
+def _slice_proof(report, request, config):
+    """Return diagnostics for missing proof that only the selected slice and fast regressions ran."""
+    configured = {check.id: check for check in config.checks}
+    fast = set(config.fast_regression_check_ids)
+    selected, excluded = set(request["selected_ids"]), set(request["excluded_ids"])
+    tests = {test["id"]: test for test in report["tests"]}
+    diagnostics = []
+    not_run = {"NOT_EXECUTED", "SKIPPED"}
+    for test_id in sorted(selected):
+        if test_id not in tests:
+            diagnostics.append(f"selected test {test_id} was not discovered")
+        elif tests[test_id]["outcome"] in not_run:
+            diagnostics.append(f"selected test {test_id} was not executed")
+    for test_id in sorted(excluded):
+        if test_id in tests and tests[test_id]["outcome"] != "NOT_EXECUTED":
+            diagnostics.append(f"excluded test {test_id} ran before its slice")
+    applied = {
+        check.id
+        for check in config.checks
+        if check.kind != "test"
+        or check.id in fast
+        or any(tests[item]["check_id"] == check.id for item in selected if item in tests)
+    }
+    for test_id in sorted(set(tests) - selected - excluded):
+        test = tests[test_id]
+        if test["check_id"] in fast:
+            if test["outcome"] in not_run:
+                diagnostics.append(f"regression test {test_id} was not executed")
+        elif test["outcome"] != "NOT_EXECUTED":
+            diagnostics.append(
+                f"test {test_id} ran outside the selected slice and the fast regression checks"
+            )
+    for check in report["checks"]:
+        if check["id"] not in applied:
+            continue
+        if check["status"] in not_run:
+            diagnostics.append(f"check {check['id']} was not executed")
+        elif check["exit_code"] not in configured[check["id"]].completed_exit_codes:
+            diagnostics.append(f"check {check['id']} did not complete")
+    return diagnostics
+
+
+def _acceptance(features, tests, results):
+    entries = []
+    rank = ["FAIL", "MISSING_TEST", "SKIPPED", "NOT_EXECUTED", "PASS"]
+    for feature in features:
+        for criterion in feature["acceptance_criteria"]:
+            ids = sorted(item for item, criteria in tests.items() if criterion in criteria)
+            statuses = []
+            for test_id in ids:
+                test = results.get(test_id)
+                if test is None:
+                    statuses.append("MISSING_TEST")
+                elif test["outcome"] in FAILED:
+                    statuses.append("FAIL")
+                else:
+                    statuses.append(test["outcome"])
+            status = min(statuses, key=rank.index) if statuses else "MISSING_TEST"
+            entries.append(
+                {"feature_id": feature["id"], "id": criterion, "status": status, "test_ids": ids}
+            )
+    return entries
+
+
+def _baseline_ids(job_dir, events, g0):
+    _, completed, _ = _last_baseline(events)
+    attempt = completed["attempt_id"]
+    _reject_job_paths(job_dir, "gate", attempt)
+    content = _read_regular(job_dir / completed["report_path"], ConfigurationError)
+    if (
+        completed["report_path"] != f"gate/{attempt}/gate-report.json"
+        or _sha256(content) != g0["baseline_report_sha256"]
+    ):
+        raise ConfigurationError("the accepted baseline report changed")
+    return {item["id"] for item in _load_json(content, "baseline report")["tests"]}
+
+
+def evaluate_gate_v2(factory_root, job_id, base_sha, mode, slice_id):
+    if mode == "fast" and not slice_id:
+        raise ConfigurationError("a workflow 2 fast Gate requires --slice")
+    if mode == "full" and slice_id is not None:
+        raise ConfigurationError("a workflow 2 full Gate does not accept --slice")
+    job_id, job_dir = _job_location(factory_root, job_id)
+    factory_root = Path(factory_root).resolve()
+    with _job_lock(job_dir):
+        return _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id)
+
+
+def _ancestor(worktree, ancestor, descendant):
+    result = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=worktree,
+        capture_output=True,
+    )
+    return result.returncode == 0
+
+
+def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id):
+    current = _read_job_contents(job_dir, job_id)
+    job = JobRecord.model_validate(current["job"])
+    _, events = _read_event_log(job_dir / "events.jsonl", job_id)
+    if job.state not in {"TESTS_RED_OK", "BUILDING", "GATE"}:
+        raise FactoryError("the Gate requires a workflow 2 job with a completed test checkpoint")
+    checkpoint = require_verified_checkpoint(factory_root, job_dir, current, events)
+    plans = [
+        item
+        for item in events
+        if item["type"] == "PLAN_APPROVED" and item["seq"] > checkpoint["seq"]
+    ]
+    if not plans:
+        raise FactoryError("an approved slice plan is required before the Gate")
+    plan_event = plans[-1]
+    g0, g1, tests, scope = _inputs(job_dir, events)
+    plan_content = _read_regular(job_dir / plan_event["plan_path"], ConfigurationError)
+    if _sha256(plan_content) != plan_event["plan_sha256"]:
+        raise ConfigurationError("the approved slice plan changed")
+    plan = _load_json(plan_content, "slice plan")
+    project_root, worktree = _worktree(factory_root, job)
+    _validate_base_sha(worktree, base_sha)
+    gate_base = checkpoint["gate_base_sha"]
+
+    ordered = [(feature, item) for feature in plan["features"] for item in feature["slices"]]
+    if mode == "full":
+        if base_sha != gate_base:
+            raise ConfigurationError("a full Gate must use the test checkpoint as its base")
+        feature_ids = [item["id"] for item in g0["features"]]
+        selected = excluded = []
+    else:
+        position = next(
+            (index for index, (_, item) in enumerate(ordered) if item["id"] == slice_id), None
+        )
+        if position is None:
+            raise ConfigurationError(f"unknown slice: {slice_id}")
+        if not _ancestor(worktree, gate_base, base_sha):
+            raise ConfigurationError("the base must descend from the test checkpoint")
+        feature_ids = [ordered[position][0]["id"]]
+        selected = sorted(ordered[position][1]["test_ids"])
+        excluded = sorted(
+            test_id for _, item in ordered[position + 1:] for test_id in item["test_ids"]
+        )
+
+    adapter_started, _, _ = _last_baseline(events)
+    adapter = load_approved_adapter(
+        factory_root, project_root, adapter_started["adapter_revision_id"]
+    )
+    config = _load_model(factory_root / "config.json", FactoryConfig)
+    secret_names = _validate_secret_env_vars(config)
+    environment = capture_environment(adapter, worktree, secret_names)
+    environment_sha256 = _sha256(_canonical(environment))
+    if environment_sha256 != g0["environment_sha256"]:
+        raise FactoryError("the environment changed since the accepted baseline")
+    baseline_ids = _baseline_ids(job_dir, events, g0) if mode == "full" else set()
+    manifest = _read_regular(job_dir / g1["manifest_path"], ConfigurationError)
+
+    head = _git_head(worktree)
+    attempt_id = str(uuid4())
+    gate_root = _reject_job_paths(job_dir, "gate")
+    gate_root.mkdir(exist_ok=True)
+    directory = gate_root / attempt_id
+    directory.mkdir()
+    adapter_mode = "slice" if mode == "fast" else "full"
+    request = {
+        "schema_version": 2,
+        "job_id": job_id,
+        "attempt_id": attempt_id,
+        "mode": adapter_mode,
+        "head_sha": head,
+        "adapter_sha256": adapter.adapter_sha256,
+        "selected_ids": selected,
+        "excluded_ids": excluded,
+        "manifest_path": str((job_dir / g1["manifest_path"]).resolve()) if selected else None,
+        "manifest_sha256": g1["manifest_sha256"] if selected else None,
+    }
+    request["request_sha256"] = _request_hash(request)
+    request_path = directory.resolve() / "request.json"
+    _write_new(request_path, _canonical(request))
+    _write_new(directory / "environment.json", _canonical(environment))
+    started_at = _timestamp()
+    clock = time.monotonic()
+
+    diagnostics = []
+    scope_violations = protected = changed = []
+    if _git_status(worktree):
+        diagnostics.append("worktree is not clean")
+    for item in g1["candidate_paths"]:
+        try:
+            if _sha256((worktree / item["path"]).read_bytes()) != item["sha256"]:
+                diagnostics.append(f"approved test file changed: {item['path']}")
+        except OSError:
+            diagnostics.append(f"approved test file is missing: {item['path']}")
+    assessment = assess_changes(
+        worktree, base_sha, scope["allowed_paths"], require_protected=False
+    )
+    changed = list(assessment.changed_paths)
+    scope_violations = list(assessment.scope_violations)
+    protected = list(assessment.protected_violations)
+    diagnostics += [f"scope violation: {path}" for path in scope_violations]
+    diagnostics += [f"protected path changed: {path}" for path in protected]
+
+    run = None
+    adapter_report = None
+    stdout = stderr = b""
+    if not diagnostics:
+        try:
+            run = run_approved_adapter(
+                factory_root,
+                project_root,
+                ["--mode", adapter_mode, "--request", str(request_path)],
+                worktree,
+                adapter.revision_id,
+            )
+        except (ConfigurationError, FactoryError, OSError) as error:
+            diagnostics.append(f"adapter could not run: {error}")
+    if run is not None:
+        stdout, stderr = run.stdout, run.stderr
+        if run.error:
+            diagnostics.append(f"adapter failed: {run.error}")
+        elif run.exit_code != 0:
+            diagnostics.append(f"adapter exited with code {run.exit_code}")
+        else:
+            try:
+                if mode == "full":
+                    adapter_report = _validate_adapter_report(stdout, request, adapter.config)
+                else:
+                    adapter_report = _slice_report(stdout, request, adapter.config)
+                    diagnostics += _slice_proof(adapter_report, request, adapter.config)
+            except ValueError as error:
+                diagnostics.append(f"invalid adapter report: {error}")
+        after_head = head
+        try:
+            after_head = _git_head(worktree)
+            if after_head != head:
+                diagnostics.append(f"HEAD changed during the run: {head} -> {after_head}")
+            if _git_status(worktree):
+                diagnostics.append("worktree changed during the run")
+            for item in g1["candidate_paths"]:
+                if _sha256((worktree / item["path"]).read_bytes()) != item["sha256"]:
+                    diagnostics.append(f"approved test file changed during the run: {item['path']}")
+        except (FactoryError, OSError) as error:
+            diagnostics.append(f"cannot verify the worktree after the run: {error}")
+        try:
+            if _read_regular(request_path) != _canonical(request):
+                diagnostics.append("request changed during the run")
+            if _read_regular(job_dir / g1["manifest_path"]) != manifest:
+                diagnostics.append("manifest changed during the run")
+        except (FactoryError, OSError) as error:
+            diagnostics.append(f"inputs changed during the run: {error}")
+        try:
+            after = capture_environment(adapter, worktree, secret_names)
+            if _sha256(_canonical(after)) != environment_sha256:
+                diagnostics.append("environment identity changed during the run")
+        except FactoryError as error:
+            diagnostics.append(f"cannot verify the environment after the run: {error}")
+    else:
+        after_head = head
+    _write_new(directory / "checks.stdout.txt", stdout)
+    _write_new(directory / "checks.stderr.txt", stderr)
+
+    configured = {check.id: check for check in adapter.config.checks}
+    checks = test_results = []
+    if adapter_report is not None:
+        checks = [
+            {
+                "id": check["id"],
+                "kind": check["kind"],
+                "required": configured[check["id"]].required,
+                "status": check["status"],
+                "exit_code": check["exit_code"],
+                "runner_completed": check["exit_code"]
+                in configured[check["id"]].completed_exit_codes,
+            }
+            for check in adapter_report["checks"]
+        ]
+        test_results = adapter_report["tests"]
+
+    results = {test["id"]: test for test in test_results}
+    acceptance = []
+    comparison = None
+    passed = adapter_report is not None and not diagnostics
+    if mode == "full" and adapter_report is not None:
+        ids = set(results)
+        comparison = {
+            "added_ids": sorted(ids - baseline_ids),
+            "retained_ids": sorted(ids & baseline_ids),
+            "missing_ids": sorted(baseline_ids - ids),
+            "retired": [],
+        }
+        diagnostics += [f"baseline test {item} is missing" for item in comparison["missing_ids"]]
+        acceptance = _acceptance(g0["features"], tests, results)
+        passed = (
+            passed
+            and not comparison["missing_ids"]
+            and all(item["status"] == "PASS" for item in acceptance)
+            and all(test["outcome"] == "PASS" for test in test_results)
+        )
+    elif adapter_report is not None:
+        fast = set(adapter.config.fast_regression_check_ids)
+        judged = [
+            test
+            for test_id, test in results.items()
+            if test_id not in excluded and (test_id in selected or test["check_id"] in fast)
+        ]
+        applied = {test["check_id"] for test in judged}
+        passed = passed and all(test["outcome"] == "PASS" for test in judged)
+        checks_to_pass = [
+            check
+            for check in checks
+            if check["required"] and (check["kind"] != "test" or check["id"] in applied | fast)
+        ]
+        passed = passed and all(check["status"] == "PASS" for check in checks_to_pass)
+    if mode == "full":
+        passed = passed and all(
+            check["status"] == "PASS" for check in checks if check["required"]
+        )
+    verdict = "PASS" if passed else "FAIL"
+    report = {
+        "schema_version": 2,
+        "gate_type": "slice" if mode == "fast" else "feature_validation",
+        "job_id": job_id,
+        "attempt_id": attempt_id,
+        "feature_ids": feature_ids,
+        "slice_id": slice_id,
+        "candidate_sha": None,
+        "job_base_sha": g0["job_base_sha"],
+        "gate_base_sha": gate_base,
+        "comparison_base_sha": base_sha,
+        "head_sha": after_head,
+        "started_at": started_at,
+        "completed_at": _timestamp(),
+        "duration_ms": int((time.monotonic() - clock) * 1000),
+        "inputs": {
+            "spec_sha256": g0["spec_sha256"],
+            "tests_sha256": g1["manifest_sha256"],
+            "slice_plan_sha256": plan_event["plan_sha256"],
+            "scope_sha256": g0["scope_sha256"],
+            "adapter_sha256": adapter.adapter_sha256,
+            "environment_sha256": environment_sha256,
+            "request_sha256": request["request_sha256"],
+        },
+        "checks": checks,
+        "tests": test_results,
+        "acceptance_criteria": acceptance,
+        "exceptions": [],
+        "baseline_comparison": comparison,
+        "scope": {"changed_paths": changed, "violations": scope_violations},
+        "protected_paths": {"violations": protected},
+        "logs": {"stdout": "checks.stdout.txt", "stderr": "checks.stderr.txt"},
+        "log_sha256": {"stdout": _sha256(stdout), "stderr": _sha256(stderr)},
+        "risk": {"status": "DEFERRED"},
+        "discovery": {"complete": adapter_report is not None, "test_count": len(test_results)},
+        "diagnostics": diagnostics,
+        "adapter": {
+            "revision_id": adapter.revision_id,
+            "exit_code": run.exit_code if run else None,
+        },
+        "verdict": verdict,
+    }
+    report_path = directory / "gate-report.json"
+    _write_new(report_path, (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return GateResult(verdict, report_path, report)

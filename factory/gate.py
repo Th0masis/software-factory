@@ -47,7 +47,7 @@ class ChecksResult:
 
 @dataclass(frozen=True)
 class GateResult:
-    verdict: Literal["PASS", "FAIL"]
+    verdict: Literal["PASS", "PASS_WITH_EXCEPTION", "FAIL"]
     report_path: Path
     report: dict[str, object]
 
@@ -141,7 +141,7 @@ def _validate_base_sha(worktree, base_sha):
         raise FactoryError(f"git merge-base --is-ancestor failed: {detail}")
 
 
-def assess_changes(worktree, base_sha, scope_manifest):
+def assess_changes(worktree, base_sha, scope_manifest, require_protected=True):
     allowed_patterns = _normalize_patterns(
         scope_manifest, "scope manifest", required=True
     )
@@ -187,9 +187,12 @@ def assess_changes(worktree, base_sha, scope_manifest):
         )
         protected_text = protected_data.decode("utf-8")
     except FactoryError as error:
-        raise ConfigurationError(
-            "base commit must contain .factory/protected.txt"
-        ) from error
+        if not require_protected:
+            protected_text = ""
+        else:
+            raise ConfigurationError(
+                "base commit must contain .factory/protected.txt"
+            ) from error
     except UnicodeDecodeError as error:
         raise ConfigurationError(
             ".factory/protected.txt must be valid UTF-8"
@@ -709,6 +712,10 @@ def _slice_check_inputs(job_dir, job, slice_id):
 
 
 def evaluate_gate(factory_root, job_id, base_sha, mode, slice_id=None):
+    from .gate2 import evaluate_gate_v2, is_workflow_2
+
+    if is_workflow_2(factory_root, job_id):
+        return evaluate_gate_v2(factory_root, job_id, base_sha, mode, slice_id)
     if not isinstance(mode, str) or mode not in {"fast", "full"}:
         raise ConfigurationError("mode must be 'fast' or 'full'")
     if slice_id is not None and (
