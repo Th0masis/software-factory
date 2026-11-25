@@ -151,6 +151,9 @@ class TestAuthorTests(unittest.TestCase):
     def _completed(self):
         return [e for e in self._events() if e["type"] == "TEST_AUTHOR_COMPLETED"][-1]
 
+    def _event(self, kind):
+        return [e for e in self._events() if e["type"] == kind][-1]
+
     def _head(self):
         return self._git(self.worktree, "rev-parse", "HEAD").strip()
 
@@ -234,7 +237,7 @@ class TestAuthorTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         g0 = [e for e in self._events() if e["type"] == "G0_APPROVED"][-1]
-        event = self._events()[-1]
+        event = self._event("G1_APPROVED")
         self.assertEqual(event["type"], "G1_APPROVED")
         self.assertEqual(
             (event["g0_id"], event["run_id"], event["manifest_path"], event["manifest_sha256"],
@@ -253,8 +256,8 @@ class TestAuthorTests(unittest.TestCase):
         )
         self.assertEqual(event["protected_matches"], [])
         self.assertTrue(event["actor"])
-        self.assertEqual(json.loads(result.stdout)["job"]["state"], "TESTS_WRITTEN")
-        self.assertEqual(self._state(), "TESTS_WRITTEN")
+        self.assertEqual(json.loads(result.stdout)["job"]["state"], "TESTS_RED_OK")
+        self.assertEqual(self._state(), "TESTS_RED_OK")
         self.assertNotEqual(self._g1().returncode, 0, "G1 must not be approved twice")
         self.assertEqual(self._types().count("G1_APPROVED"), 1)
         self.assertEqual(len(self.calls), 1)
@@ -523,7 +526,7 @@ class TestAuthorTests(unittest.TestCase):
         self.assertEqual(self._cli("job", "status", self.job_id).returncode, 0)
 
         def tamper(events):
-            events[-1]["candidate_paths"][0]["sha256"] = "0" * 64
+            next(e for e in events if e["type"] == "G1_APPROVED")["candidate_paths"][0]["sha256"] = "0" * 64
 
         self._rewrite_events(tamper)
         self.assertEqual(self._cli("job", "status", self.job_id).returncode, 2)
@@ -564,7 +567,7 @@ class TestAuthorTests(unittest.TestCase):
 
         self.assertEqual(self._completed()["outcome"], "OK")
         self.assertEqual(self._g1().returncode, 0)
-        self.assertEqual(self._events()[-1]["protected_matches"], ["tests/test_delete.py"])
+        self.assertEqual(self._event("G1_APPROVED")["protected_matches"], ["tests/test_delete.py"])
 
     def _unsafe(name, files=None, mutate=None, response=None, raw=None, keeps_files=True):
         def run(self):

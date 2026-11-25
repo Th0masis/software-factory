@@ -1159,6 +1159,16 @@ def _read_event_log(path, job_id):
                 validate_author_event(
                     path.parent, events, event, event_job, job, workflow_version
                 )
+            elif event["type"] in {
+                "RED_COMPLETED",
+                "CHECKPOINT_STARTED",
+                "CHECKPOINT_COMPLETED",
+            }:
+                from .red import validate_red_event
+
+                validate_red_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
             else:
                 raise ConfigurationError(f"invalid event type for job {job_id}")
         job = event_job
@@ -1453,9 +1463,9 @@ def register_tests(factory_root, job_id, manifest_path, approved):
             "workflow_version"
         )
     if workflow_version == 2:
-        from .author import approve_g1
+        from .red import prepare_tests
 
-        return approve_g1(Path(factory_root), job_id, manifest_path, approved)
+        return prepare_tests(Path(factory_root), job_id, manifest_path, approved)
 
     source_path = Path(manifest_path)
     if source_path.is_symlink():
@@ -2252,6 +2262,16 @@ def _validate_initializer_failure_event(job_dir, event, previous):
             raise ConfigurationError("initializer diagnostics are missing or invalid")
 
 
+def _guard_workflow_2(factory_root, job_dir, current, what):
+    if current.get("workflow_version") != 2:
+        return
+    from .red import require_verified_checkpoint
+
+    _, events = _read_event_log(job_dir / "events.jsonl", job_dir.name)
+    require_verified_checkpoint(factory_root, job_dir, current, events)
+    raise FactoryError(f"workflow 2 {what} is not implemented yet")
+
+
 def register_slice_plan(factory_root, job_id, plan_path, init_script_path, approved):
     if not approved:
         raise ConfigurationError("slice plan registration requires explicit --approve")
@@ -2295,6 +2315,7 @@ def register_slice_plan(factory_root, job_id, plan_path, init_script_path, appro
         job = JobRecord.model_validate(current["job"])
         if job.state != "TESTS_RED_OK":
             raise ConfigurationError("slice plan approval requires TESTS_RED_OK")
+        _guard_workflow_2(factory_root, job_dir, current, "slice plan")
         if current["last_event"]["type"] != "INITIALIZER_RUN_COMPLETED":
             raise ConfigurationError("slice plan approval requires a completed initializer run")
         if job.worktree_status != "attached" or not job.worktree_path:
@@ -2474,6 +2495,7 @@ def initialize_job(factory_root, job_id, profile_name):
         job = JobRecord.model_validate(current["job"])
         if job.state != "TESTS_RED_OK":
             raise ConfigurationError("initializer requires TESTS_RED_OK")
+        _guard_workflow_2(factory_root, job_dir, current, "initializer")
         if current["last_event"]["type"] in {
             "INITIALIZER_RUN_STARTED",
             "INITIALIZER_RUN_COMPLETED",

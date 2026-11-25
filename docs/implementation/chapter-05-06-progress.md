@@ -2,7 +2,70 @@
 
 - **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
 - **Branch:** `feat/baseline-feature-validation`.
-- **Scope:** Slices 1-6 only; the remaining workflow is not implemented.
+- **Scope:** Slices 1-7 only; the remaining workflow is not implemented.
+
+## Slice 7 - Red run and checkpoint
+
+- Decision (accepted because the user was unavailable; the contract names neither trigger nor
+  artifact shape): no new CLI. The existing `factory job prepare JOB_ID --stage tests --path
+  MANIFEST --approve` (v2) now runs `red.prepare_tests`: from `SPEC_APPROVED` it calls
+  `author.approve_g1` (own lock) and then, under one lock, the red run and the checkpoint. Repeating
+  the command with the byte-identical manifest is the explicit recovery: in `TESTS_WRITTEN`
+  (G1 durable, last red `BLOCKED` or never run) it starts a new red attempt; in `TESTS_RED_OK`
+  with `CHECKPOINT_STARTED` but no `CHECKPOINT_COMPLETED` (or red done, no intent) it continues the
+  checkpoint without another red run; a completed checkpoint gives exit 1. Result keys `red`
+  (`outcome` RED|BLOCKED|NOT_STARTED, `attempt_id`, `report_path`, `report_sha256`, `diagnostics`)
+  and `checkpoint` (`checkpoint_id`, `checkpoint_sha`, `gate_base_sha`, `parent_sha`); the CLI exits 1
+  when `red.outcome != RED`. A pre-run failure right after a fresh G1 (adapter revision differs
+  from the accepted baseline, environment hash differs from G0, candidate changed) is
+  `NOT_STARTED` (G1 stays); on an explicit retry it raises (exit 1).
+- Red run (`factory/red.py`): request per contract section 4.1 (`mode "red"`, `head_sha` =
+  `job_base_sha`, `selected_ids` = all manifest ids sorted, `excluded_ids` [], `manifest_path` absolute,
+  `manifest_sha256` = G1 manifest) executed with `run_approved_adapter(... --mode red ...)` pinned
+  to the baseline adapter revision. Artifacts `jobs/<id>/red/<attempt-uuid>/{request.json,
+  environment.json,adapter.stdout,adapter.stderr,red-report.json}`. The adapter report is strict
+  JSON; it must echo the request, `discovery_complete`, discovered == selected, pass the shared
+  `baseline._check_checks_and_tests`, every check must have a completed exit code, every
+  non-test check must PASS, and EVERY test must be `ASSERTION_FAILURE` (PASS, ERROR, SKIPPED,
+  missing, extra, duplicate => `BLOCKED`). Post-run: HEAD == base, the candidate files and hashes
+  unchanged, no other change, request/manifest bytes unchanged, environment hash unchanged. Any
+  diagnostic => `BLOCKED` (state stays `TESTS_WRITTEN`, nothing committed). Factory
+  `red-report.json` (`gate_type "baseline_red"`, outcome RED|BLOCKED, diagnostics, log hashes).
+- Events (replay: `red.validate_red_event` from `_read_event_log`): `RED_COMPLETED` {attempt_id,
+  g1_seq, base_sha, request_path/sha256, report_path/sha256, outcome}; RED sets `TESTS_RED_OK`,
+  BLOCKED leaves `TESTS_WRITTEN`. There is no `RED_STARTED` (not in the contract); an interrupted
+  red run leaves no event and is simply rerun. `CHECKPOINT_STARTED` {checkpoint_id, g1_seq,
+  red_attempt_id, red_report_sha256, parent_sha = job_base_sha, paths[{path,sha256}]} (one per
+  successful red) and `CHECKPOINT_COMPLETED` {checkpoint_id, intent_seq, checkpoint_sha,
+  gate_base_sha (== checkpoint_sha), parent_sha, paths}. `gate_base_sha` lives only in the event
+  (`JobRecord` unchanged). Replay verifies G1/G0 binding, artifact hashes, canonical request and
+  report, selected ids from the stored manifest, and one intent/completion per red.
+- Checkpoint: after the intent event the worktree must contain exactly the approved files (status
+  `??` or `A `, bytes == approved hashes, HEAD == base); `git add` of exactly those paths,
+  `git commit --no-verify` (no `-a`, no amend, no reset), then verification: one parent == base,
+  `diff --name-status` = only `A` of exactly those paths, regular blob modes, blob hashes ==
+  approved, clean worktree, HEAD == commit. Recovery after a crash after the commit only appends
+  the completion when the same verification passes; any other state (extra staged/untracked file,
+  extra commit, wrong parent/paths) is an error needing human repair.
+  `red.require_verified_checkpoint` re-verifies a completed checkpoint (commit, ancestor of HEAD).
+- M1 / `tests.json`: for workflow 2 no `tests.json` is created (the G1 manifest is the source of
+  truth). `initialize_job` and `register_slice_plan` in `TESTS_RED_OK` require a verified checkpoint
+  and then fail with "workflow 2 ... is not implemented yet" (slice 8+). M1 is unchanged.
+- Tests: `tests/test_red_checkpoint.py` (11 tests): happy path with exact commit, 12 non-red
+  scenarios with retry, adapter mutating the worktree/HEAD, changed candidate, adapter revision
+  mismatch, crash before/after the commit, recovery refusals, initializer/plan guards, replay
+  tamper. The fake adapter (`tests/test_baseline.py`) reads an optional `<marker>.red` scenario
+  file; slice-6 G1 tests now expect `TESTS_RED_OK`.
+- **RED:** the new tests failed first (6 failures, 17 errors; no `factory.red`). **GREEN:**
+  full `discover -s tests`: 234 tests (11 new), 2 skips (symlink privilege), 1862 s, all OK; the
+  11 new tests passed on the first run. `compileall` and
+  `git -c core.whitespace=cr-at-eol diff --check` passed. No real agent was run.
+- **Limits:** the post-run check is not an OS sandbox; actor is the local user; hooks other than
+  pre-commit/commit-msg are not disabled (the post-commit verification catches their effects);
+  `.gitattributes` conversions make the commit differ from the approved bytes and fail closed;
+  G1 still does not check environment drift (red does, against G0); a still-running red adapter is
+  not detected; `job transition` in v2 can still write an event that replay rejects (pre-existing);
+  not implemented: plan, v2 Gate, attempt limits, `--observed-attempt`, retire, gate-review.
 
 ## Slice 6 - Test Author and G1
 

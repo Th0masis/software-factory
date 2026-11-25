@@ -28,6 +28,14 @@ parser.add_argument("--request", required=True)
 args = parser.parse_args()
 request = json.loads(Path(args.request).read_text(encoding="utf-8"))
 Path(SCENARIO["marker"]).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+if request["mode"] == "red":
+    red_file = Path(SCENARIO["marker"] + ".red")
+    red = json.loads(red_file.read_text(encoding="utf-8")) if red_file.exists() else {}
+    SCENARIO.update(red)
+    if "tests" not in red:
+        SCENARIO["tests"] = [
+            [item, "ASSERTION_FAILURE", "assertion evidence"] for item in request["selected_ids"]
+        ]
 if SCENARIO.get("sleep"):
     time.sleep(SCENARIO["sleep"])
 if SCENARIO.get("write"):
@@ -54,10 +62,10 @@ report = {
     "mode": request["mode"],
     "head_sha": request["head_sha"],
     "request_sha256": request["request_sha256"],
-    "manifest_sha256": None,
+    "manifest_sha256": request["manifest_sha256"],
     "discovery_complete": True,
-    "selected_ids": [],
-    "excluded_ids": [],
+    "selected_ids": request["selected_ids"],
+    "excluded_ids": request["excluded_ids"],
     "discovered_ids": [item["id"] for item in tests],
     "checks": [
         {"id": "build", "kind": "build",

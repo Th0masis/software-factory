@@ -289,7 +289,10 @@ def _check_adapter_report(stdout, request, config):
     ):
         raise ValueError("a full report must not select or exclude tests")
     discovered = _unique_ids(report["discovered_ids"], "discovered_ids")
+    return _check_checks_and_tests(report, config, discovered)
 
+
+def _check_checks_and_tests(report, config, discovered):
     configured = {check.id: check for check in config.checks}
     checks = report["checks"]
     if not isinstance(checks, list) or any(

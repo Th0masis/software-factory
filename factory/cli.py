@@ -202,4 +202,7 @@ def main(argv=None):
     author_run = result.get("test_author") if isinstance(result, dict) else None
     if author_run and author_run["outcome"] != "OK":
         return 1
+    red_run = result.get("red") if isinstance(result, dict) else None
+    if red_run and red_run["outcome"] != "RED":
+        return 1
     return 0
