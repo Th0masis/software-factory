@@ -1175,6 +1175,12 @@ def _read_event_log(path, job_id):
                 validate_plan_event(
                     path.parent, events, event, event_job, job, workflow_version
                 )
+            elif event["type"] in ("SLICE_GATE_RECORDED", "FINAL_GATE_RECORDED"):
+                from .gate2 import validate_gate_record_event
+
+                validate_gate_record_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
             else:
                 raise ConfigurationError(f"invalid event type for job {job_id}")
         job = event_job

@@ -73,6 +73,7 @@ def _parser():
     gate.add_argument("--base", required=True)
     gate.add_argument("--mode", choices=("fast", "full"), required=True)
     gate.add_argument("--slice")
+    gate.add_argument("--record", action="store_true")
     worktree = job_commands.add_parser("worktree")
     worktree_commands = worktree.add_subparsers(
         dest="worktree_command", required=True
@@ -145,18 +146,16 @@ def main(argv=None):
             result = resume_job(Path.cwd(), args.job_id, args.reason)
         elif args.job_command == "gate":
             result = evaluate_gate(
-                Path.cwd(), args.job_id, args.base, args.mode, args.slice
+                Path.cwd(), args.job_id, args.base, args.mode, args.slice, args.record
             )
-            print(
-                json.dumps(
-                    {
-                        "verdict": result.verdict,
-                        "report_path": str(result.report_path),
-                        "report": result.report,
-                    },
-                    sort_keys=True,
-                )
-            )
+            output = {
+                "verdict": result.verdict,
+                "report_path": str(result.report_path),
+                "report": result.report,
+            }
+            if result.recorded is not None:
+                output["recorded"] = result.recorded
+            print(json.dumps(output, sort_keys=True))
             return 0 if result.verdict in {"PASS", "PASS_WITH_EXCEPTION"} else 1
         elif args.job_command == "baseline":
             if args.baseline_command == "run":

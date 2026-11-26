@@ -50,6 +50,7 @@ class GateResult:
     verdict: Literal["PASS", "PASS_WITH_EXCEPTION", "FAIL"]
     report_path: Path
     report: dict[str, object]
+    recorded: dict[str, object] | None = None
 
 
 def _normalize_patterns(patterns, name, *, required):
@@ -711,11 +712,13 @@ def _slice_check_inputs(job_dir, job, slice_id):
     return slices[0], selected_ids, filtered_manifest
 
 
-def evaluate_gate(factory_root, job_id, base_sha, mode, slice_id=None):
+def evaluate_gate(factory_root, job_id, base_sha, mode, slice_id=None, record=False):
     from .gate2 import evaluate_gate_v2, is_workflow_2
 
     if is_workflow_2(factory_root, job_id):
-        return evaluate_gate_v2(factory_root, job_id, base_sha, mode, slice_id)
+        return evaluate_gate_v2(factory_root, job_id, base_sha, mode, slice_id, record)
+    if record:
+        raise ConfigurationError("--record requires a workflow 2 job")
     if not isinstance(mode, str) or mode not in {"fast", "full"}:
         raise ConfigurationError("mode must be 'fast' or 'full'")
     if slice_id is not None and (

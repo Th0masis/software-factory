@@ -147,7 +147,7 @@ class GateV2Tests(red_tests.RedCheckpointTests):
 
     # Plan approval
 
-    def test_v2_plan_is_validated_and_journaled_without_leaving_tests_red_ok(self):
+    def test_v2_plan_is_validated_and_journaled_and_enters_building(self):
         self._ready()
         before = len(self._events())
 
@@ -159,7 +159,7 @@ class GateV2Tests(red_tests.RedCheckpointTests):
         checkpoint = [e for e in self._events() if e["type"] == "CHECKPOINT_COMPLETED"][-1]
         g0 = [e for e in self._events() if e["type"] == "G0_APPROVED"][-1]
         g1 = [e for e in self._events() if e["type"] == "G1_APPROVED"][-1]
-        self.assertEqual(self._state(), "TESTS_RED_OK")
+        self.assertEqual(self._state(), "BUILDING")
         self.assertEqual(event["checkpoint_id"], checkpoint["checkpoint_id"])
         self.assertEqual(event["spec_sha256"], g0["spec_sha256"])
         self.assertEqual(event["scope_sha256"], g0["scope_sha256"])
@@ -186,7 +186,7 @@ class GateV2Tests(red_tests.RedCheckpointTests):
         self._assert_refused(self._approve_plan(script="def broken(:\n"), 2)
         self.assertNotIn("PLAN_APPROVED", self._types())
         self.assertEqual(self._approve_plan().returncode, 0)
-        self._assert_refused(self._approve_plan(), 1)
+        self._assert_refused(self._approve_plan(), 2)
         self.assertEqual(self._count("PLAN_APPROVED"), 1)
 
     def test_v2_plan_rejects_unsafe_unmapped_or_cross_feature_mappings(self):

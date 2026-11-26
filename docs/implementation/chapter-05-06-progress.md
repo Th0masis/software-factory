@@ -2,7 +2,46 @@
 
 - **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
 - **Branch:** `feat/baseline-feature-validation`.
-- **Scope:** Slices 1-8 only; the remaining workflow is not implemented.
+- **Scope:** Slices 1-9 only; the remaining workflow is not implemented.
+
+## Slice 9 - Qualified progression (PASS_WITH_EXCEPTION, Gate events, state advance)
+
+- Decisions (accepted because user unavailable): (1) `factory job gate ... [--record]`: without
+  `--record` the Gate stays state-neutral diagnostics (as in slice 8); only recorded attempts
+  advance the job and (in slice 10) count towards the attempt limit. M1 + `--record` ->
+  `ConfigurationError`. (2) `PLAN_APPROVED` now moves `TESTS_RED_OK -> BUILDING` (contract); slice 8
+  test updated accordingly. (3) New v2 event types `SLICE_GATE_RECORDED` / `FINAL_GATE_RECORDED`
+  (the M1 names `SLICE_GATE_COMPLETED`/`FINAL_GATE_COMPLETED`/`SLICE_PASSED` are taken by M1
+  replay validation). Events carry the state change themselves (v2 `JOB_STATE_CHANGED` is not allowed).
+- Qualification (`gate2._qualify`): a failing test is covered only if outcome `ASSERTION_FAILURE`, an
+  active exception (G0 `approval_ids` -> `EXCEPTION_APPROVED`) exists for the test id, category and
+  normalized fingerprint match, and the test is not a registered G1 test. A test-kind check may stay
+  `FAIL` only if the runner completed and every failing test in it is covered; build/other required
+  checks, ERROR, new failures, changed evidence (diagnostic `exception evidence changed: <id>`),
+  unexecuted/skipped tests never qualify. Verdict `PASS_WITH_EXCEPTION` = would-be PASS with >=1
+  covered failure; test outcomes stay real; `exceptions[]` lists approval, baseline/current
+  fingerprints and log paths (disclosed). Plain PASS is never relabeled; unqualified failure = FAIL.
+- Recording (`--record`, under the job lock, preflight before the adapter runs): slice needs
+  `BUILDING`, the next unpassed slice in plan order, base = checkpoint `gate_base_sha` or the
+  `head_sha` of the last passed slice, and a commit on top of the base; final needs `GATE`. Event
+  fields: attempt_id, gate_type, slice_id, plan_seq, report_path/sha256, gate_base/comparison_base/
+  head sha, verdict, approval_ids (FAIL attempts are recorded too). Transitions: slice PASS/PWE ->
+  `BUILDING` or `GATE` after the last slice; slice FAIL -> `BUILDING`; final PASS/PWE -> `REVIEW`;
+  final FAIL -> `GATE`. Passed slices are derived from recorded passing events after the last plan.
+- Replay (`gate2.validate_gate_record_event`, git-free): event shape, state, plan/slice order and
+  base chain, unique attempt, report hash and canonical form, event<->report binding, inputs/log/
+  request hashes, verdict consistency (PASS without failures/exceptions, PWE with exceptions that
+  match approvals, fingerprints recomputed from report evidence, test not G1, required FAIL checks
+  only covered test checks, FAIL without exceptions).
+- Tests: `tests/test_gate_qualified.py` (7: matching exception -> PWE exit 0 and neutral; waiver
+  limits table incl. changed evidence/ERROR/new failure/build FAIL/unexecuted/exit code; final
+  PWE and failing AC/missing test; recorded flow s1->s2->s3->final BUILDING->GATE->REVIEW; FAIL and
+  repeat refusal; out-of-order/wrong base refusals without running the adapter; 10 replay tamper
+  cases). RED: 6 of 7 failed before implementation; GREEN: 7/7.
+- Not done: attempt limit (slice 10), `gate-review`, observed-PASS invalidation of exceptions after
+  G0, test retirement, initializer execution/setup commit, slice-path enforcement vs changed files.
+  M1 `run`/`initializer` are not guarded in v2. Limits: post-run check is not an OS sandbox; actor =
+  local user; v2 `job transition` can write an event that replay rejects (pre-existing).
 
 ## Slice 8 - Slice plan and v2 Gate (slice and final)
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .adapter import (
+    SHA256,
     _canonical,
     _read_regular,
     _sha256,
@@ -15,8 +16,11 @@ from .adapter import (
 )
 from .baseline import (
     ADAPTER_REPORT_KEYS,
+    COMMIT_SHA,
     EVENT_KEYS,
+    GATE_REPORT_KEYS,
     _check_checks_and_tests,
+    _fingerprint,
     _git_head,
     _git_status,
     _request_hash,
@@ -69,6 +73,21 @@ PLAN_FIELDS = {
 }
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 FAILED = {"ASSERTION_FAILURE", "ERROR"}
+PASSING = {"PASS", "PASS_WITH_EXCEPTION"}
+RECORD_FIELDS = {
+    "attempt_id",
+    "gate_type",
+    "slice_id",
+    "plan_seq",
+    "report_path",
+    "report_sha256",
+    "gate_base_sha",
+    "comparison_base_sha",
+    "head_sha",
+    "verdict",
+    "approval_ids",
+}
+RECORD_TYPES = {"SLICE_GATE_RECORDED", "FINAL_GATE_RECORDED"}
 
 
 def _load_json(content, label):
@@ -254,7 +273,7 @@ def approve_plan(factory_root, job_id, plan_path, init_script_path):
             "spec_sha256": g0["spec_sha256"],
             "tests_sha256": g1["manifest_sha256"],
         }
-        updated = job.model_copy(update={"updated_at": _timestamp()})
+        updated = job.model_copy(update={"state": "BUILDING", "updated_at": _timestamp()})
         persisted = _append_event(
             job_dir, current, updated, "PLAN_APPROVED", "Slice plan approved", details
         )
@@ -286,7 +305,10 @@ def validate_plan_event(job_dir, events, event, event_job, job, workflow_version
             item["type"] == "PLAN_APPROVED" and item["seq"] > done[-1]["seq"]
             for item in events
         )
-        and event_job == job.model_copy(update={"updated_at": event_job.updated_at}),
+        and event_job
+        == job.model_copy(
+            update={"state": "BUILDING", "resume_state": None, "updated_at": event_job.updated_at}
+        ),
         job_id,
         "plan event",
     )
@@ -439,6 +461,73 @@ def _acceptance(features, tests, results):
     return entries
 
 
+def _active_exceptions(events, g0):
+    approvals = {
+        item["approval_id"]: item for item in events if item["type"] == "EXCEPTION_APPROVED"
+    }
+    try:
+        return {approvals[item]["test_id"]: approvals[item] for item in g0["approval_ids"]}
+    except KeyError as error:
+        raise ConfigurationError("G0 references an unknown exception approval") from error
+
+
+def _qualify(tests, active, registered, worktree_path):
+    """Return the IDs of failures matching an exception and a predicate for check statuses."""
+    covered = set()
+    for test in tests:
+        approval = active.get(test["id"])
+        if (
+            test["outcome"] == "ASSERTION_FAILURE"
+            and approval is not None
+            and test["id"] not in registered
+            and test["failure"]["category"] == approval["category"]
+            and _fingerprint(test["failure"]["evidence"], worktree_path)["sha256"]
+            == approval["fingerprint"]["sha256"]
+        ):
+            covered.add(test["id"])
+
+    def check_ok(check):
+        if check["status"] == "PASS":
+            return True
+        failing = [
+            test["id"]
+            for test in tests
+            if test["check_id"] == check["id"] and test["outcome"] in FAILED
+        ]
+        return (
+            check["status"] == "FAIL"
+            and check["kind"] == "test"
+            and check.get("runner_completed") is True
+            and bool(failing)
+            and all(item in covered for item in failing)
+        )
+
+    return covered, check_ok
+
+
+def _exception_entries(tests, covered, active, attempt_id, worktree_path):
+    entries = []
+    for test in sorted(tests, key=lambda item: item["id"]):
+        if test["id"] not in covered:
+            continue
+        approval = active[test["id"]]
+        entries.append(
+            {
+                "approval_id": approval["approval_id"],
+                "test_id": test["id"],
+                "baseline_attempt_id": approval["attempt_id"],
+                "baseline_report_sha256": approval["report_sha256"],
+                "baseline_fingerprint_sha256": approval["fingerprint"]["sha256"],
+                "current_fingerprint_sha256": _fingerprint(
+                    test["failure"]["evidence"], worktree_path
+                )["sha256"],
+                "baseline_log_path": f"gate/{approval['attempt_id']}/checks.stdout.txt",
+                "current_log_path": f"gate/{attempt_id}/checks.stdout.txt",
+            }
+        )
+    return entries
+
+
 def _baseline_ids(job_dir, events, g0):
     _, completed, _ = _last_baseline(events)
     attempt = completed["attempt_id"]
@@ -452,7 +541,7 @@ def _baseline_ids(job_dir, events, g0):
     return {item["id"] for item in _load_json(content, "baseline report")["tests"]}
 
 
-def evaluate_gate_v2(factory_root, job_id, base_sha, mode, slice_id):
+def evaluate_gate_v2(factory_root, job_id, base_sha, mode, slice_id, record=False):
     if mode == "fast" and not slice_id:
         raise ConfigurationError("a workflow 2 fast Gate requires --slice")
     if mode == "full" and slice_id is not None:
@@ -460,7 +549,7 @@ def evaluate_gate_v2(factory_root, job_id, base_sha, mode, slice_id):
     job_id, job_dir = _job_location(factory_root, job_id)
     factory_root = Path(factory_root).resolve()
     with _job_lock(job_dir):
-        return _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id)
+        return _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id, record)
 
 
 def _ancestor(worktree, ancestor, descendant):
@@ -472,7 +561,277 @@ def _ancestor(worktree, ancestor, descendant):
     return result.returncode == 0
 
 
-def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id):
+def _passed_slices(events, plan_seq):
+    return [
+        item
+        for item in events
+        if item["seq"] > plan_seq
+        and item["type"] == "SLICE_GATE_RECORDED"
+        and item["verdict"] in PASSING
+    ]
+
+
+def _check_record_target(job, events, plan_event, ordered, worktree, base_sha, mode, slice_id, gate_base):
+    """Refuse a recorded Gate that cannot advance the workflow before anything runs."""
+    passed = _passed_slices(events, plan_event["seq"])
+    head = _git_head(worktree)
+    if mode == "full":
+        if job.state != "GATE":
+            raise ConfigurationError("a recorded final Gate requires every slice to have passed")
+        if not _ancestor(worktree, passed[-1]["head_sha"], head):
+            raise ConfigurationError("the final head must contain the last passed slice")
+        return len(passed)
+    if job.state != "BUILDING" or len(passed) >= len(ordered):
+        raise ConfigurationError("a recorded slice Gate requires an unfinished BUILDING job")
+    expected = ordered[len(passed)][1]["id"]
+    if slice_id != expected:
+        raise ConfigurationError(f"the next slice to record is {expected}")
+    expected_base = passed[-1]["head_sha"] if passed else gate_base
+    if base_sha != expected_base:
+        raise ConfigurationError(f"a recorded slice Gate must use {expected_base} as its base")
+    if head == base_sha or not _ancestor(worktree, base_sha, head):
+        raise ConfigurationError("a recorded slice Gate needs a slice commit on top of its base")
+    return len(passed)
+
+
+def _record(job_dir, job_id, events, plan_event, mode, passed_count, ordered, report, report_path):
+    current = _read_job_contents(job_dir, job_id)
+    if current["last_event"]["seq"] != events[-1]["seq"]:
+        raise FactoryError("the job journal changed during the Gate")
+    job = JobRecord.model_validate(current["job"])
+    passing = report["verdict"] in PASSING
+    if mode == "full":
+        state = "REVIEW" if passing else "GATE"
+    else:
+        state = "GATE" if passing and passed_count + 1 == len(ordered) else "BUILDING"
+    updated = job.model_copy(
+        update={"state": state, "resume_state": None, "updated_at": _timestamp()}
+    )
+    details = {
+        "attempt_id": report["attempt_id"],
+        "gate_type": report["gate_type"],
+        "slice_id": report["slice_id"],
+        "plan_seq": plan_event["seq"],
+        "report_path": f"gate/{report['attempt_id']}/gate-report.json",
+        "report_sha256": _sha256(report_path.read_bytes()),
+        "gate_base_sha": report["gate_base_sha"],
+        "comparison_base_sha": report["comparison_base_sha"],
+        "head_sha": report["head_sha"],
+        "verdict": report["verdict"],
+        "approval_ids": [item["approval_id"] for item in report["exceptions"]],
+    }
+    kind = "FINAL_GATE_RECORDED" if mode == "full" else "SLICE_GATE_RECORDED"
+    persisted = _append_event(
+        job_dir, current, updated, kind, f"Gate recorded: {report['verdict']}", details
+    )
+    return {"seq": persisted["last_event"]["seq"], "type": kind, "state": state}
+
+
+def validate_gate_record_event(job_dir, events, event, event_job, job, workflow_version):
+    job_id = job.job_id
+    final = event["type"] == "FINAL_GATE_RECORDED"
+    plans = [item for item in events if item["type"] == "PLAN_APPROVED"]
+    done = [item for item in events if item["type"] == "CHECKPOINT_COMPLETED"]
+    _check(
+        workflow_version == 2
+        and bool(plans)
+        and bool(done)
+        and plans[-1]["seq"] > done[-1]["seq"]
+        and set(event) == EVENT_KEYS | RECORD_FIELDS
+        and job.state == ("GATE" if final else "BUILDING")
+        and event["verdict"] in {"PASS", "PASS_WITH_EXCEPTION", "FAIL"},
+        job_id,
+        "gate record",
+    )
+    plan_event, checkpoint = plans[-1], done[-1]
+    passed = _passed_slices(events, plan_event["seq"])
+    plan = _load_json(_read_regular(job_dir / plan_event["plan_path"], ConfigurationError), "plan")
+    ordered = [item["id"] for feature in plan["features"] for item in feature["slices"]]
+    passing = event["verdict"] in PASSING
+    if final:
+        state = "REVIEW" if passing else "GATE"
+        position_ok = (
+            len(passed) == len(ordered)
+            and event["slice_id"] is None
+            and event["comparison_base_sha"] == checkpoint["gate_base_sha"]
+            and event["gate_type"] == "feature_validation"
+        )
+    else:
+        state = "GATE" if passing and len(passed) + 1 == len(ordered) else "BUILDING"
+        expected_base = passed[-1]["head_sha"] if passed else checkpoint["gate_base_sha"]
+        position_ok = (
+            len(passed) < len(ordered)
+            and event["slice_id"] == ordered[len(passed)]
+            and event["comparison_base_sha"] == expected_base
+            and event["gate_type"] == "slice"
+        )
+    attempt = event["attempt_id"]
+    _check(
+        position_ok
+        and event["plan_seq"] == plan_event["seq"]
+        and isinstance(attempt, str)
+        and str(_uuid(attempt)) == attempt
+        and not any(
+            item["type"] in RECORD_TYPES and item["attempt_id"] == attempt for item in events
+        )
+        and event["gate_base_sha"] == checkpoint["gate_base_sha"]
+        and isinstance(event["head_sha"], str)
+        and COMMIT_SHA.fullmatch(event["head_sha"]) is not None
+        and event["report_path"] == f"gate/{attempt}/gate-report.json"
+        and event_job
+        == job.model_copy(
+            update={"state": state, "resume_state": None, "updated_at": event_job.updated_at}
+        ),
+        job_id,
+        "gate record binding",
+    )
+    directory = _reject_job_paths(job_dir, "gate", attempt)
+    content = _read_regular(job_dir / event["report_path"], ConfigurationError)
+    _check(_sha256(content) == event["report_sha256"], job_id, "gate report hash")
+    report = _load_json(content, "gate report")
+    _check(
+        content == (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        and isinstance(report, dict)
+        and set(report) == GATE_REPORT_KEYS
+        and report["job_id"] == job_id
+        and report["attempt_id"] == attempt
+        and report["gate_type"] == event["gate_type"]
+        and report["slice_id"] == event["slice_id"]
+        and report["gate_base_sha"] == event["gate_base_sha"]
+        and report["comparison_base_sha"] == event["comparison_base_sha"]
+        and report["head_sha"] == event["head_sha"]
+        and report["verdict"] == event["verdict"],
+        job_id,
+        "gate report binding",
+    )
+    g0, g1, tests, _ = _inputs(job_dir, events)
+    inputs = report["inputs"]
+    request_content = _read_regular(directory / "request.json", ConfigurationError)
+    request = _load_json(request_content, "gate request")
+    _check(
+        request_content == _canonical(request)
+        and request["request_sha256"] == _request_hash(request)
+        and inputs["request_sha256"] == request["request_sha256"]
+        and request["attempt_id"] == attempt
+        and request["head_sha"] == event["head_sha"]
+        and inputs["spec_sha256"] == g0["spec_sha256"]
+        and inputs["tests_sha256"] == g1["manifest_sha256"]
+        and inputs["slice_plan_sha256"] == plan_event["plan_sha256"]
+        and inputs["scope_sha256"] == g0["scope_sha256"]
+        and inputs["environment_sha256"] == g0["environment_sha256"]
+        and _sha256(_read_regular(directory / "checks.stdout.txt")) == report["log_sha256"]["stdout"]
+        and _sha256(_read_regular(directory / "checks.stderr.txt")) == report["log_sha256"]["stderr"],
+        job_id,
+        "gate report inputs",
+    )
+    results = report["tests"]
+    failing = {test["id"] for test in results if test["outcome"] in FAILED}
+    judged = (
+        {test["id"] for test in results}
+        if final
+        else set(request["selected_ids"])
+    )
+    exceptions = report["exceptions"]
+    exception_ids = [item["test_id"] for item in exceptions]
+    approvals = {
+        item["approval_id"]: item for item in events if item["type"] == "EXCEPTION_APPROVED"
+    }
+    if event["verdict"] == "FAIL":
+        _check(
+            exceptions == [] and event["approval_ids"] == [], job_id, "failed gate exceptions"
+        )
+        return
+    covered_checks = {
+        test["check_id"]: all(
+            other["id"] in exception_ids
+            for other in results
+            if other["check_id"] == test["check_id"] and other["outcome"] in FAILED
+        )
+        for test in results
+    }
+    required_ok = all(
+        check["status"] == "PASS"
+        or (
+            check["required"]
+            and check["kind"] == "test"
+            and check["runner_completed"] is True
+            and covered_checks.get(check["id"], False)
+            and check["status"] == "FAIL"
+        )
+        for check in report["checks"]
+        if check["required"] and (final or check["kind"] != "test" or check["id"] in covered_checks)
+    )
+    _check(
+        report["diagnostics"] == []
+        and report["discovery"]["complete"] is True
+        and all(
+            test["outcome"] == "PASS" or test["id"] in exception_ids
+            for test in results
+            if test["id"] in judged
+        )
+        and (not final or failing <= set(exception_ids))
+        and (not final or all(item["status"] == "PASS" for item in report["acceptance_criteria"]))
+        and (not final or report["baseline_comparison"]["missing_ids"] == [])
+        and required_ok,
+        job_id,
+        "passing gate report",
+    )
+    if event["verdict"] == "PASS":
+        _check(
+            exceptions == [] and event["approval_ids"] == [] and not (failing & judged),
+            job_id,
+            "passing gate exceptions",
+        )
+        return
+    by_test = {test["id"]: test for test in results}
+    active = {item for item in g0["approval_ids"]}
+    _check(
+        bool(exceptions)
+        and exception_ids == sorted(exception_ids)
+        and len(set(exception_ids)) == len(exception_ids)
+        and event["approval_ids"] == sorted(item["approval_id"] for item in exceptions),
+        job_id,
+        "gate exceptions",
+    )
+    for item in exceptions:
+        approval = approvals.get(item["approval_id"])
+        test = by_test.get(item["test_id"])
+        fingerprint = (
+            _fingerprint(test["failure"]["evidence"], job.worktree_path)["sha256"]
+            if test is not None and test["outcome"] == "ASSERTION_FAILURE"
+            else None
+        )
+        _check(
+            set(item)
+            == {
+                "approval_id",
+                "test_id",
+                "baseline_attempt_id",
+                "baseline_report_sha256",
+                "baseline_fingerprint_sha256",
+                "current_fingerprint_sha256",
+                "baseline_log_path",
+                "current_log_path",
+            }
+            and approval is not None
+            and item["approval_id"] in active
+            and approval["test_id"] == item["test_id"]
+            and item["test_id"] not in tests
+            and fingerprint is not None
+            and test["failure"]["category"] == approval["category"]
+            and item["baseline_attempt_id"] == approval["attempt_id"]
+            and item["baseline_report_sha256"] == approval["report_sha256"]
+            and item["baseline_fingerprint_sha256"] == approval["fingerprint"]["sha256"]
+            and item["current_fingerprint_sha256"] == fingerprint
+            and fingerprint == approval["fingerprint"]["sha256"]
+            and item["baseline_log_path"] == f"gate/{approval['attempt_id']}/checks.stdout.txt"
+            and item["current_log_path"] == f"gate/{attempt}/checks.stdout.txt",
+            job_id,
+            "gate exception",
+        )
+
+
+def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id, record=False):
     current = _read_job_contents(job_dir, job_id)
     job = JobRecord.model_validate(current["job"])
     _, events = _read_event_log(job_dir / "events.jsonl", job_id)
@@ -514,6 +873,13 @@ def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id):
         selected = sorted(ordered[position][1]["test_ids"])
         excluded = sorted(
             test_id for _, item in ordered[position + 1:] for test_id in item["test_ids"]
+        )
+
+    active = _active_exceptions(events, g0)
+    passed_count = 0
+    if record:
+        passed_count = _check_record_target(
+            job, events, plan_event, ordered, worktree, base_sha, mode, slice_id, gate_base
         )
 
     adapter_started, _, _ = _last_baseline(events)
@@ -654,6 +1020,21 @@ def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id):
     acceptance = []
     comparison = None
     passed = adapter_report is not None and not diagnostics
+    covered = set()
+    check_ok = lambda check: check["status"] == "PASS"  # noqa: E731
+    if adapter_report is not None:
+        covered, check_ok = _qualify(test_results, active, set(tests), job.worktree_path)
+        for test in test_results:
+            approval = active.get(test["id"])
+            if (
+                approval is not None
+                and test["id"] not in covered
+                and test["outcome"] == "ASSERTION_FAILURE"
+                and test["id"] not in tests
+                and test["id"] not in excluded
+            ):
+                diagnostics.append(f"exception evidence changed: {test['id']}")
+                passed = False
     if mode == "full" and adapter_report is not None:
         ids = set(results)
         comparison = {
@@ -668,7 +1049,7 @@ def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id):
             passed
             and not comparison["missing_ids"]
             and all(item["status"] == "PASS" for item in acceptance)
-            and all(test["outcome"] == "PASS" for test in test_results)
+            and all(test["outcome"] == "PASS" or test["id"] in covered for test in test_results)
         )
     elif adapter_report is not None:
         fast = set(adapter.config.fast_regression_check_ids)
@@ -678,18 +1059,23 @@ def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id):
             if test_id not in excluded and (test_id in selected or test["check_id"] in fast)
         ]
         applied = {test["check_id"] for test in judged}
-        passed = passed and all(test["outcome"] == "PASS" for test in judged)
+        passed = passed and all(test["outcome"] == "PASS" or test["id"] in covered for test in judged)
         checks_to_pass = [
             check
             for check in checks
             if check["required"] and (check["kind"] != "test" or check["id"] in applied | fast)
         ]
-        passed = passed and all(check["status"] == "PASS" for check in checks_to_pass)
+        passed = passed and all(check_ok(check) for check in checks_to_pass)
+        covered = covered & {test["id"] for test in judged}
     if mode == "full":
-        passed = passed and all(
-            check["status"] == "PASS" for check in checks if check["required"]
-        )
-    verdict = "PASS" if passed else "FAIL"
+        passed = passed and all(check_ok(check) for check in checks if check["required"])
+    qualified = passed and bool(covered)
+    verdict = "PASS_WITH_EXCEPTION" if qualified else "PASS" if passed else "FAIL"
+    entries = (
+        _exception_entries(test_results, covered, active, attempt_id, job.worktree_path)
+        if qualified
+        else []
+    )
     report = {
         "schema_version": 2,
         "gate_type": "slice" if mode == "fast" else "feature_validation",
@@ -717,7 +1103,7 @@ def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id):
         "checks": checks,
         "tests": test_results,
         "acceptance_criteria": acceptance,
-        "exceptions": [],
+        "exceptions": entries,
         "baseline_comparison": comparison,
         "scope": {"changed_paths": changed, "violations": scope_violations},
         "protected_paths": {"violations": protected},
@@ -734,4 +1120,9 @@ def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id):
     }
     report_path = directory / "gate-report.json"
     _write_new(report_path, (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8"))
-    return GateResult(verdict, report_path, report)
+    recorded = None
+    if record:
+        recorded = _record(
+            job_dir, job_id, events, plan_event, mode, passed_count, ordered, report, report_path
+        )
+    return GateResult(verdict, report_path, report, recorded)
