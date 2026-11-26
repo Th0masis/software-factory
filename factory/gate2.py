@@ -1,3 +1,4 @@
+import getpass
 import json
 import re
 import subprocess
@@ -88,6 +89,9 @@ RECORD_FIELDS = {
     "approval_ids",
 }
 RECORD_TYPES = {"SLICE_GATE_RECORDED", "FINAL_GATE_RECORDED"}
+MAX_ATTEMPTS = 3
+START_FIELDS = {"attempt_id", "gate_type", "slice_id", "plan_seq", "comparison_base_sha"}
+REVIEW_FIELDS = {"gate_type", "slice_id", "plan_seq", "batch", "attempt_ids"}
 
 
 def _load_json(content, label):
@@ -571,6 +575,25 @@ def _passed_slices(events, plan_seq):
     ]
 
 
+def _batch(events, plan_seq, gate_type, slice_id):
+    """Return the started attempts of the stage's open batch and how many reviews preceded it."""
+    stage = [
+        item
+        for item in events
+        if item["seq"] > plan_seq
+        and item["type"] in {"GATE_ATTEMPT_STARTED", "GATE_REVIEW_APPROVED"}
+        and item["plan_seq"] == plan_seq
+        and item["gate_type"] == gate_type
+        and item["slice_id"] == slice_id
+    ]
+    reviews = [item for item in stage if item["type"] == "GATE_REVIEW_APPROVED"]
+    floor = reviews[-1]["seq"] if reviews else 0
+    started = [
+        item for item in stage if item["type"] == "GATE_ATTEMPT_STARTED" and item["seq"] > floor
+    ]
+    return started, len(reviews)
+
+
 def _check_record_target(job, events, plan_event, ordered, worktree, base_sha, mode, slice_id, gate_base):
     """Refuse a recorded Gate that cannot advance the workflow before anything runs."""
     passed = _passed_slices(events, plan_event["seq"])
@@ -580,6 +603,7 @@ def _check_record_target(job, events, plan_event, ordered, worktree, base_sha, m
             raise ConfigurationError("a recorded final Gate requires every slice to have passed")
         if not _ancestor(worktree, passed[-1]["head_sha"], head):
             raise ConfigurationError("the final head must contain the last passed slice")
+        _check_attempts(events, plan_event, "feature_validation", None)
         return len(passed)
     if job.state != "BUILDING" or len(passed) >= len(ordered):
         raise ConfigurationError("a recorded slice Gate requires an unfinished BUILDING job")
@@ -591,12 +615,84 @@ def _check_record_target(job, events, plan_event, ordered, worktree, base_sha, m
         raise ConfigurationError(f"a recorded slice Gate must use {expected_base} as its base")
     if head == base_sha or not _ancestor(worktree, base_sha, head):
         raise ConfigurationError("a recorded slice Gate needs a slice commit on top of its base")
+    _check_attempts(events, plan_event, "slice", slice_id)
     return len(passed)
 
 
-def _record(job_dir, job_id, events, plan_event, mode, passed_count, ordered, report, report_path):
+def _check_attempts(events, plan_event, gate_type, slice_id):
+    started, _ = _batch(events, plan_event["seq"], gate_type, slice_id)
+    if len(started) >= MAX_ATTEMPTS:
+        raise ConfigurationError(
+            f"{MAX_ATTEMPTS} Gate attempts are exhausted for this stage; "
+            "a recorded `factory job gate-review approve` is required before another attempt"
+        )
+
+
+def approve_gate_review(factory_root, job_id, stage, slice_id, reason, approved):
+    if not approved:
+        raise ConfigurationError("gate review approval requires explicit --approve")
+    reason = (reason or "").strip()
+    actor = getpass.getuser().strip()
+    if not reason or not actor:
+        raise ConfigurationError("gate review approval requires a local actor and a reason")
+    if stage == "slice" and not slice_id:
+        raise ConfigurationError("a slice gate review requires --slice")
+    if stage == "final" and slice_id is not None:
+        raise ConfigurationError("a final gate review does not accept --slice")
+    job_id, job_dir = _job_location(factory_root, job_id)
+    factory_root = Path(factory_root).resolve()
+    if not is_workflow_2(factory_root, job_id):
+        raise ConfigurationError("gate review requires a workflow 2 job")
+    with _job_lock(job_dir):
+        current = _read_job_contents(job_dir, job_id)
+        job, events = _read_event_log(job_dir / "events.jsonl", job_id)
+        if job.state not in {"BUILDING", "GATE"}:
+            raise ConfigurationError("a gate review requires a BUILDING or GATE job")
+        plans = [item for item in events if item["type"] == "PLAN_APPROVED"]
+        done = [item for item in events if item["type"] == "CHECKPOINT_COMPLETED"]
+        if not plans or not done or plans[-1]["seq"] < done[-1]["seq"]:
+            raise ConfigurationError("an approved slice plan is required before a gate review")
+        plan_event = plans[-1]
+        plan = _load_json(
+            _read_regular(job_dir / plan_event["plan_path"], ConfigurationError), "slice plan"
+        )
+        ordered = [item["id"] for feature in plan["features"] for item in feature["slices"]]
+        passed = _passed_slices(events, plan_event["seq"])
+        if stage == "final":
+            gate_type, state_ok = "feature_validation", job.state == "GATE"
+        else:
+            gate_type = "slice"
+            state_ok = (
+                job.state == "BUILDING"
+                and len(passed) < len(ordered)
+                and ordered[len(passed)] == slice_id
+            )
+        if not state_ok:
+            raise ConfigurationError("the job is not waiting on the requested gate stage")
+        started, batch = _batch(events, plan_event["seq"], gate_type, slice_id)
+        if len(started) < MAX_ATTEMPTS:
+            raise ConfigurationError("the attempt batch for this stage is not exhausted")
+        updated = job.model_copy(update={"updated_at": _timestamp()})
+        _append_event(
+            job_dir,
+            current,
+            updated,
+            "GATE_REVIEW_APPROVED",
+            reason,
+            {
+                "gate_type": gate_type,
+                "slice_id": slice_id,
+                "plan_seq": plan_event["seq"],
+                "batch": batch,
+                "attempt_ids": [item["attempt_id"] for item in started],
+            },
+        )
+        return {"gate_review": {"stage": stage, "slice_id": slice_id, "batch": batch}}
+
+
+def _record(job_dir, job_id, last_seq, plan_event, mode, passed_count, ordered, report, report_path):
     current = _read_job_contents(job_dir, job_id)
-    if current["last_event"]["seq"] != events[-1]["seq"]:
+    if current["last_event"]["seq"] != last_seq:
         raise FactoryError("the job journal changed during the Gate")
     job = JobRecord.model_validate(current["job"])
     passing = report["verdict"] in PASSING
@@ -625,6 +721,87 @@ def _record(job_dir, job_id, events, plan_event, mode, passed_count, ordered, re
         job_dir, current, updated, kind, f"Gate recorded: {report['verdict']}", details
     )
     return {"seq": persisted["last_event"]["seq"], "type": kind, "state": state}
+
+
+def _started_ok(events, event):
+    starts = [
+        item
+        for item in events
+        if item["type"] == "GATE_ATTEMPT_STARTED" and item["attempt_id"] == event["attempt_id"]
+    ]
+    return (
+        len(starts) == 1
+        and events[-1]["seq"] == starts[0]["seq"]
+        and all(
+            starts[0][key] == event[key]
+            for key in ("plan_seq", "gate_type", "slice_id", "comparison_base_sha")
+        )
+    )
+
+
+def _stage_state(job_dir, events, job, gate_type, slice_id):
+    """Return the plan and checkpoint events and the expected base when the stage is current."""
+    plans = [item for item in events if item["type"] == "PLAN_APPROVED"]
+    done = [item for item in events if item["type"] == "CHECKPOINT_COMPLETED"]
+    if not plans or not done or plans[-1]["seq"] < done[-1]["seq"]:
+        return None
+    plan_event, checkpoint = plans[-1], done[-1]
+    plan = _load_json(_read_regular(job_dir / plan_event["plan_path"], ConfigurationError), "plan")
+    ordered = [item["id"] for feature in plan["features"] for item in feature["slices"]]
+    passed = _passed_slices(events, plan_event["seq"])
+    if gate_type == "feature_validation":
+        ok = job.state == "GATE" and slice_id is None and len(passed) == len(ordered)
+        base = checkpoint["gate_base_sha"]
+    else:
+        ok = (
+            gate_type == "slice"
+            and job.state == "BUILDING"
+            and len(passed) < len(ordered)
+            and slice_id == ordered[len(passed)]
+        )
+        base = passed[-1]["head_sha"] if passed else checkpoint["gate_base_sha"]
+    return (plan_event, base) if ok else None
+
+
+def validate_gate_attempt_event(job_dir, events, event, event_job, job, workflow_version):
+    job_id = job.job_id
+    review = event["type"] == "GATE_REVIEW_APPROVED"
+    _check(
+        workflow_version == 2
+        and set(event) == EVENT_KEYS | (REVIEW_FIELDS if review else START_FIELDS)
+        and event_job == job.model_copy(update={"updated_at": event_job.updated_at}),
+        job_id,
+        "gate attempt event",
+    )
+    stage = _stage_state(job_dir, events, job, event["gate_type"], event["slice_id"])
+    _check(stage is not None and event["plan_seq"] == stage[0]["seq"], job_id, "gate stage")
+    started, batch = _batch(events, stage[0]["seq"], event["gate_type"], event["slice_id"])
+    if review:
+        _check(
+            isinstance(event["reason"], str)
+            and event["reason"].strip() != ""
+            and isinstance(event["actor"], str)
+            and event["actor"].strip() != ""
+            and len(started) == MAX_ATTEMPTS
+            and event["attempt_ids"] == [item["attempt_id"] for item in started]
+            and event["batch"] == batch,
+            job_id,
+            "gate review",
+        )
+        return
+    attempt = event["attempt_id"]
+    _check(
+        isinstance(attempt, str)
+        and str(_uuid(attempt)) == attempt
+        and not any(
+            item["type"] == "GATE_ATTEMPT_STARTED" and item["attempt_id"] == attempt
+            for item in events
+        )
+        and event["comparison_base_sha"] == stage[1]
+        and len(started) < MAX_ATTEMPTS,
+        job_id,
+        "gate attempt",
+    )
 
 
 def validate_gate_record_event(job_dir, events, event, event_job, job, workflow_version):
@@ -671,6 +848,7 @@ def validate_gate_record_event(job_dir, events, event, event_job, job, workflow_
         and event["plan_seq"] == plan_event["seq"]
         and isinstance(attempt, str)
         and str(_uuid(attempt)) == attempt
+        and _started_ok(events, event)
         and not any(
             item["type"] in RECORD_TYPES and item["attempt_id"] == attempt for item in events
         )
@@ -897,6 +1075,23 @@ def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id, record=False)
 
     head = _git_head(worktree)
     attempt_id = str(uuid4())
+    last_seq = events[-1]["seq"]
+    if record:
+        started = _append_event(
+            job_dir,
+            current,
+            job.model_copy(update={"updated_at": _timestamp()}),
+            "GATE_ATTEMPT_STARTED",
+            "Gate attempt started",
+            {
+                "attempt_id": attempt_id,
+                "gate_type": "slice" if mode == "fast" else "feature_validation",
+                "slice_id": slice_id,
+                "plan_seq": plan_event["seq"],
+                "comparison_base_sha": base_sha,
+            },
+        )
+        last_seq = started["last_event"]["seq"]
     gate_root = _reject_job_paths(job_dir, "gate")
     gate_root.mkdir(exist_ok=True)
     directory = gate_root / attempt_id
@@ -1123,6 +1318,6 @@ def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id, record=False)
     recorded = None
     if record:
         recorded = _record(
-            job_dir, job_id, events, plan_event, mode, passed_count, ordered, report, report_path
+            job_dir, job_id, last_seq, plan_event, mode, passed_count, ordered, report, report_path
         )
     return GateResult(verdict, report_path, report, recorded)

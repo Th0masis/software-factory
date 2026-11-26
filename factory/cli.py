@@ -9,6 +9,7 @@ from .adapter import approve_project_checks, propose_project_checks
 from .author import restart_test_author
 from .baseline import approve_exception, run_baseline
 from .gate import evaluate_gate
+from .gate2 import approve_gate_review
 from .job import (
     ConfigurationError,
     FactoryError,
@@ -74,6 +75,14 @@ def _parser():
     gate.add_argument("--mode", choices=("fast", "full"), required=True)
     gate.add_argument("--slice")
     gate.add_argument("--record", action="store_true")
+    review = job_commands.add_parser("gate-review")
+    review_commands = review.add_subparsers(dest="review_command", required=True)
+    review_approve = review_commands.add_parser("approve")
+    review_approve.add_argument("job_id")
+    review_approve.add_argument("--stage", choices=("slice", "final"), required=True)
+    review_approve.add_argument("--slice")
+    review_approve.add_argument("--reason", required=True)
+    review_approve.add_argument("--approve", action="store_true")
     worktree = job_commands.add_parser("worktree")
     worktree_commands = worktree.add_subparsers(
         dest="worktree_command", required=True
@@ -157,6 +166,10 @@ def main(argv=None):
                 output["recorded"] = result.recorded
             print(json.dumps(output, sort_keys=True))
             return 0 if result.verdict in {"PASS", "PASS_WITH_EXCEPTION"} else 1
+        elif args.job_command == "gate-review":
+            result = approve_gate_review(
+                Path.cwd(), args.job_id, args.stage, args.slice, args.reason, args.approve
+            )
         elif args.job_command == "baseline":
             if args.baseline_command == "run":
                 result = run_baseline(Path.cwd(), args.job_id)

@@ -198,7 +198,8 @@ class QualifiedGateTests(unittest.TestCase):
             self.assertEqual(self._status_code(), 0)
             base = head
         self.assertEqual(
-            self._types()[-3:], ["SLICE_GATE_RECORDED"] * 3
+            [kind for kind in self._types() if kind.endswith("_GATE_RECORDED")][-3:],
+            ["SLICE_GATE_RECORDED"] * 3,
         )
 
         result = self._final(record=True)

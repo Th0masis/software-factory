@@ -2,7 +2,42 @@
 
 - **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
 - **Branch:** `feat/baseline-feature-validation`.
-- **Scope:** Slices 1-9 only; the remaining workflow is not implemented.
+- **Scope:** Slices 1-10 only; the remaining workflow is not implemented.
+
+## Slice 10 - Attempt limit and gate review
+
+- Decisions (accepted because user unavailable): (1) Counting needs a durable "started" fact, so a
+  new v2 event `GATE_ATTEMPT_STARTED` (attempt_id, gate_type, slice_id, plan_seq,
+  comparison_base_sha; state-neutral) is appended under the job lock by `--record` after the
+  preflight and environment checks and before the attempt directory/adapter exist. Only recorded
+  attempts count; diagnostic Gates (no `--record`) never do. An interrupted attempt has a start
+  but no `*_GATE_RECORDED` and still consumes a slot; a refused preflight consumes nothing.
+  (2) The `GATE_REVIEW_APPROVED` name is free (grep: no M1 use), so the contract name is used.
+  (3) Review/limit refusals are `ConfigurationError` (exit 2), like other recorded-Gate refusals.
+- Batches: per stage (slice id, or final) and plan, the open batch = `GATE_ATTEMPT_STARTED` events
+  after the stage's last `GATE_REVIEW_APPROVED`; 3 starts block the next recorded attempt before
+  anything runs. A passing record moves the job on, so the stage never reaches the limit.
+  Slice and final counters are separate; nothing is derived from state, so `transition`+`resume`
+  cannot reset them. No automatic execution after a review or a failure.
+- `factory job gate-review approve JOB_ID --stage slice|final [--slice ID] --reason TEXT --approve`
+  (`gate2.approve_gate_review`): v2 only, needs `--approve`, non-blank reason and local actor,
+  `--slice` required for slice and forbidden for final, the stage must be the current one
+  (`BUILDING` next slice / `GATE`) and its batch exhausted. Event fields: gate_type, slice_id,
+  plan_seq, batch (index of the exhausted batch), attempt_ids (the three), reason; actor in the
+  standard field. State-neutral; opens exactly one new batch of 3.
+- Replay (`validate_gate_attempt_event`, git-free): start = unique UUID, current stage, expected
+  base, batch < 3; review = exhausted batch with exactly the three attempt ids, correct batch
+  index, reason/actor present; a `*_GATE_RECORDED` must now follow its own `GATE_ATTEMPT_STARTED`
+  immediately and match its stage/base. Slice-9 journals without start events are no longer
+  valid (no such journals exist outside tests).
+- Tests: `tests/test_gate_attempts.py` (9: block on the 4th with no adapter run; diagnostics and a
+  pass do not consume; separate slice/slice/final counters; interrupted start consumes; review
+  refusals; one new batch and no execution; final review to REVIEW; resume bypass; replay
+  tamper). RED: 8 of 9 failed before implementation; GREEN: 9/9.
+- Not done: `--observed-attempt`, test retirement, observed-PASS invalidation, initializer/setup
+  commit, slice-path enforcement, interrupted-attempt report finalization (a started attempt
+  without a record is only counted, never finalized or replayed).
+
 
 ## Slice 9 - Qualified progression (PASS_WITH_EXCEPTION, Gate events, state advance)
 
