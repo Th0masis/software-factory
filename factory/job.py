@@ -22,6 +22,10 @@ class ConfigurationError(Exception):
     pass
 
 
+class GateAttemptsExhausted(ConfigurationError):
+    pass
+
+
 class FactoryError(Exception):
     pass
 
@@ -72,6 +76,7 @@ class RunnerProfile(BaseModel):
     effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
     context: Literal["default", "long_context"]
     max_ai_credits: int
+    deny_tools: list[str] = []
 
     @field_validator("agent", "model")
     @classmethod
@@ -93,11 +98,13 @@ class FactoryConfig(BaseModel):
 
     jobs_dir: str = "jobs"
     worktrees_dir: str = "worktrees"
+    projects_dir: str = "projects"
     runner: RunnerConfig = RunnerConfig()
     gate: GateConfig = GateConfig()
     profiles: dict[str, RunnerProfile] = {}
+    test_author_profile: str | None = None
 
-    @field_validator("jobs_dir", "worktrees_dir")
+    @field_validator("jobs_dir", "worktrees_dir", "projects_dir")
     @classmethod
     def validate_storage_path(cls, value):
         if not value.strip():
@@ -583,7 +590,18 @@ def _validate_red_report(job_dir, job, event):
         raise ConfigurationError("baseline-red report does not match registered tests")
 
 
-def _validate_initializer_attempt(job_dir, event):
+def _initializer_scope_path(job_dir, workflow_version, events):
+    if workflow_version == 2:
+        from .g0 import _g0_status
+
+        g0, valid = _g0_status(events)
+        if g0 is None or not valid:
+            raise ConfigurationError("initializer G0 scope is missing or invalid")
+        return job_dir / g0["scope_path"]
+    return job_dir / "scope.json"
+
+
+def _validate_initializer_attempt(job_dir, event, workflow_version=1, events=()):
     attempt_id = event.get("attempt_id")
     if (
         not isinstance(attempt_id, str)
@@ -603,7 +621,7 @@ def _validate_initializer_attempt(job_dir, event):
         or not attempt_dir.is_dir()
     ):
         raise ConfigurationError("initializer attempt artifacts are missing or invalid")
-    scope_path = job_dir / "scope.json"
+    scope_path = _initializer_scope_path(job_dir, workflow_version, events)
     if scope_path.is_symlink() or not scope_path.is_file():
         raise ConfigurationError("initializer scope is missing or invalid")
     try:
@@ -623,8 +641,8 @@ def _validate_initializer_attempt(job_dir, event):
         raise ConfigurationError("initializer task snapshot hash mismatch")
 
 
-def _validate_initializer_artifacts(job_dir, event):
-    _validate_initializer_attempt(job_dir, event)
+def _validate_initializer_artifacts(job_dir, event, workflow_version=1, events=()):
+    _validate_initializer_attempt(job_dir, event, workflow_version, events)
     attempt_id = event["attempt_id"]
 
     artifact_fields = {
@@ -658,6 +676,7 @@ def _read_event_log(path, job_id):
 
     events = []
     job = None
+    workflow_version = None
     for sequence, line in enumerate(contents.splitlines(), start=1):
         try:
             event = json.loads(line)
@@ -708,9 +727,15 @@ def _read_event_log(path, job_id):
                 or event_job.resume_state is not None
             ):
                 raise ConfigurationError(f"invalid initial event for job {job_id}")
+            if "workflow_version" in event:
+                if type(event["workflow_version"]) is not int or event["workflow_version"] != 2:
+                    raise ConfigurationError(f"invalid workflow version for job {job_id}")
+                workflow_version = 2
         else:
             if job is None:
                 raise ConfigurationError(f"invalid event type for job {job_id}")
+            if workflow_version == 2 and "workflow_version" in event:
+                raise ConfigurationError(f"unexpected workflow version for job {job_id}")
             if event["type"] in {"JOB_STATE_CHANGED", "JOB_RESUMED"}:
                 if (
                     event.get("from") != job.state
@@ -749,6 +774,15 @@ def _read_event_log(path, job_id):
                 if expected_job != event_job:
                     raise ConfigurationError(
                         f"invalid state event data for job {job_id}"
+                    )
+                if (
+                    workflow_version == 2
+                    and event["type"] == "JOB_STATE_CHANGED"
+                    and event_job.state not in {"NEEDS_HUMAN", "FAILED"}
+                ):
+                    raise ConfigurationError(
+                        f"workflow 2 state {event_job.state} requires an accepted "
+                        f"initial baseline and its own approval event for job {job_id}"
                     )
                 is_spec_approval = (
                     event["type"] == "JOB_STATE_CHANGED"
@@ -954,7 +988,7 @@ def _read_event_log(path, job_id):
                             f"invalid initializer failure event for job {job_id}"
                         )
                     _validate_initializer_failure_event(
-                        path.parent, event, events[-1]
+                        path.parent, event, events[-1], workflow_version, events
                     )
                 elif (
                     has_input_metadata
@@ -972,6 +1006,15 @@ def _read_event_log(path, job_id):
                 "SLICE_PASSED",
             }:
                 _validate_run_event(path.parent, events, event, event_job)
+            elif event["type"] in {
+                "BUILDER_ATTEMPT_STARTED",
+                "BUILDER_ATTEMPT_COMPLETED",
+            }:
+                from .gate2 import validate_builder_event
+
+                validate_builder_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
             elif event["type"] in {"FINAL_GATE_STARTED", "FINAL_GATE_COMPLETED"}:
                 _validate_final_gate_event(path.parent, events, event, event_job)
             elif event["type"] == "INITIALIZER_RUN_STARTED":
@@ -984,7 +1027,9 @@ def _read_event_log(path, job_id):
                     raise ConfigurationError(
                         f"invalid initializer start event for job {job_id}"
                     )
-                _validate_initializer_attempt(path.parent, event)
+                _validate_initializer_attempt(
+                    path.parent, event, workflow_version, events
+                )
             elif event["type"] == "INITIALIZER_RUN_COMPLETED":
                 if (
                     job.state != "TESTS_RED_OK"
@@ -1013,10 +1058,12 @@ def _read_event_log(path, job_id):
                     raise ConfigurationError(
                         f"initializer diagnostics are missing or invalid for job {job_id}"
                     )
-                _validate_initializer_artifacts(path.parent, event)
+                _validate_initializer_artifacts(
+                    path.parent, event, workflow_version, events
+                )
             elif event["type"] == "WORKTREE_ATTACH_STARTED":
                 if (
-                    job.state != "SPEC_APPROVED"
+                    job.state != ("DRAFT_SPEC" if workflow_version == 2 else "SPEC_APPROVED")
                     or job.worktree_status != "not_attached"
                     or event_job.worktree_status != "attaching"
                     or not event_job.work_branch
@@ -1112,6 +1159,69 @@ def _read_event_log(path, job_id):
                     raise ConfigurationError(
                         f"invalid worktree release event for job {job_id}"
                     )
+            elif event["type"] in {
+                "BASELINE_STARTED",
+                "BASELINE_COMPLETED",
+                "BASELINE_ACCEPTED",
+                "EXCEPTION_APPROVED",
+                "EXCEPTION_INVALIDATED",
+            }:
+                from .baseline import validate_baseline_event
+
+                validate_baseline_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
+            elif event["type"] == "G0_APPROVED":
+                from .g0 import validate_g0_event
+
+                validate_g0_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
+            elif event["type"] in {
+                "TEST_AUTHOR_STARTED",
+                "TEST_AUTHOR_COMPLETED",
+                "G1_APPROVED",
+            }:
+                from .author import validate_author_event
+
+                validate_author_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
+            elif event["type"] in {
+                "RED_STARTED",
+                "RED_COMPLETED",
+                "CHECKPOINT_STARTED",
+                "CHECKPOINT_COMPLETED",
+            }:
+                from .red import validate_red_event
+
+                validate_red_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
+            elif event["type"] in {"PLAN_APPROVAL_STARTED", "PLAN_APPROVED"}:
+                from .gate2 import (
+                    validate_plan_approval_started_event,
+                    validate_plan_event,
+                )
+
+                validator = (
+                    validate_plan_approval_started_event
+                    if event["type"] == "PLAN_APPROVAL_STARTED"
+                    else validate_plan_event
+                )
+                validator(path.parent, events, event, event_job, job, workflow_version)
+            elif event["type"] in ("SLICE_GATE_RECORDED", "FINAL_GATE_RECORDED"):
+                from .gate2 import validate_gate_record_event
+
+                validate_gate_record_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
+            elif event["type"] in ("GATE_ATTEMPT_STARTED", "GATE_REVIEW_APPROVED"):
+                from .gate2 import validate_gate_attempt_event
+
+                validate_gate_attempt_event(
+                    path.parent, events, event, event_job, job, workflow_version
+                )
             else:
                 raise ConfigurationError(f"invalid event type for job {job_id}")
         job = event_job
@@ -1158,6 +1268,7 @@ def create_job(factory_root, project_path, title):
         "ts": timestamp,
         "job_id": job_id,
         "type": "JOB_CREATED",
+        "workflow_version": 2,
         "actor": getpass.getuser(),
         "reason": "Job created",
         "data": job.model_dump(mode="json"),
@@ -1203,13 +1314,64 @@ def _read_job_contents(job_dir, job_id):
     if snapshot != job:
         _write_snapshot(snapshot_path, job)
     _write_job_projections(job_dir, events)
-    return {"job": job.model_dump(mode="json"), "last_event": events[-1]}
+    result = {"job": job.model_dump(mode="json"), "last_event": events[-1]}
+    if events[0].get("workflow_version") == 2:
+        result["workflow_version"] = 2
+    return result
 
 
 def read_job(factory_root, job_id):
     job_id, job_dir = _job_location(factory_root, job_id)
     with _job_lock(job_dir):
         return _read_job_contents(job_dir, job_id)
+
+
+def inspect_job_journal(factory_root, job_id):
+    job_id, job_dir = _job_location(factory_root, job_id)
+    path = job_dir / "events.jsonl"
+    if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+        raise ConfigurationError("job event log is not a regular file")
+    try:
+        content = path.read_bytes()
+    except OSError as error:
+        raise FactoryError(f"cannot read job events {job_id}: {error}") from error
+    if not content or not content.endswith(b"\n"):
+        raise ConfigurationError(f"incomplete event log for job {job_id}")
+    try:
+        events = [json.loads(line) for line in content.decode("utf-8").splitlines()]
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ConfigurationError(f"invalid event log for job {job_id}: {error}") from error
+    if (
+        not events
+        or not isinstance(events[0], dict)
+        or events[0].get("workflow_version") != 2
+        or any(not isinstance(event, dict) for event in events)
+        or any(
+            event.get("job_id") != job_id
+            or type(event.get("seq")) is not int
+            or event["seq"] != sequence
+            for sequence, event in enumerate(events, start=1)
+        )
+    ):
+        raise ConfigurationError(f"not a workflow 2 event log for job {job_id}")
+    starts = {
+        event.get("attempt_id")
+        for event in events
+        if event.get("type") == "GATE_ATTEMPT_STARTED"
+    }
+    legacy_records = [
+        event
+        for event in events
+        if event.get("type") in {"SLICE_GATE_RECORDED", "FINAL_GATE_RECORDED"}
+        and event.get("attempt_id") not in starts
+    ]
+    if not legacy_records:
+        raise ConfigurationError("no legacy/unverified Gate records found")
+    return {
+        "job_id": job_id,
+        "status": "legacy/unverified",
+        "events": events,
+    }
 
 
 def _persist_event(job_dir, event, updated):
@@ -1262,9 +1424,26 @@ def _record_state_change(job_dir, current, target, reason, resuming=False, detai
     return _persist_event(job_dir, event, updated)
 
 
-def register_spec(factory_root, job_id, spec_path, approved):
+def register_spec(factory_root, job_id, spec_path, approved, scope_path=None):
     if not approved:
         raise ConfigurationError("spec registration requires explicit --approve")
+    _, workflow_dir = _job_location(factory_root, job_id)
+    with _job_lock(workflow_dir):
+        workflow_version = _read_job_contents(workflow_dir, workflow_dir.name).get(
+            "workflow_version"
+        )
+    if workflow_version == 2:
+        from .author import run_test_author
+        from .g0 import approve_g0
+
+        result = approve_g0(Path(factory_root), job_id, spec_path, scope_path)
+        try:
+            result["test_author"] = run_test_author(Path(factory_root), job_id)
+        except (ConfigurationError, FactoryError, OSError) as error:
+            result["test_author"] = {"outcome": "NOT_STARTED", "message": str(error)}
+        return result
+    if scope_path is not None:
+        raise ConfigurationError("--scope applies only to workflow 2 jobs")
 
     source_path = Path(spec_path)
     if source_path.is_symlink():
@@ -1378,6 +1557,16 @@ def _write_baseline_red_artifacts(job_dir, result):
 def register_tests(factory_root, job_id, manifest_path, approved):
     if not approved:
         raise ConfigurationError("test registration requires explicit --approve")
+
+    _, workflow_dir = _job_location(factory_root, job_id)
+    with _job_lock(workflow_dir):
+        workflow_version = _read_job_contents(workflow_dir, workflow_dir.name).get(
+            "workflow_version"
+        )
+    if workflow_version == 2:
+        from .red import prepare_tests
+
+        return prepare_tests(Path(factory_root), job_id, manifest_path, approved)
 
     source_path = Path(manifest_path)
     if source_path.is_symlink():
@@ -1506,17 +1695,29 @@ def register_tests(factory_root, job_id, manifest_path, approved):
         return completed
 
 
-def _initializer_task(spec_content, tests, scope):
+def _initializer_task(spec_content, tests, scope, workflow_version=1):
+    if workflow_version == 2:
+        plan_shape = (
+            "schema_version 2 and this shape: features is a non-empty ordered array whose "
+            "ids, titles, and acceptance_criteria exactly match the approved G0 features. "
+            "Every feature contains ordered slices with id, goal, exact repository-relative "
+            "paths (not globs), non-empty acceptance_criteria, and test_ids. Use every "
+            "registered test ID exactly once; map each slice only to its feature's criteria."
+        )
+    else:
+        plan_shape = (
+            "schema_version 1 and this shape: features is a non-empty ordered array of "
+            "objects with id, title, and ordered slices. Each slice has id, goal, paths "
+            "(exact repository-relative paths, not globs), acceptance (testable criteria), "
+            "and test_ids (registered test IDs). Use each registered test ID exactly once "
+            "across all slices."
+        )
     return (
         "You are the Software Factory initializer. Do not edit or create files in the "
         "target worktree. Read the locked specification, registered tests, and source "
         "files as needed, then return exactly one JSON object in your final assistant "
         "message with keys `plan` and `init_script`.\n\n"
-        "The plan must use schema_version 1 and this shape: features is a non-empty "
-        "ordered array of objects with id, title, and ordered slices. Each slice has "
-        "id, goal, paths (exact repository-relative paths, not globs), acceptance "
-        "(testable criteria), and test_ids (registered test IDs). Use each registered "
-        "test ID exactly once across all slices. The init_script value must be the "
+        f"The plan must use {plan_shape} The init_script value must be the "
         "complete Python source for `.factory/init.py`.\n\n"
         "Approved specification:\n"
         f"{spec_content.decode('utf-8')}\n\n"
@@ -1753,24 +1954,68 @@ def _write_projection(path, content):
 
 
 def _write_job_projections(job_dir, events):
-    approval = next(
-        (
-            event
+    if events[0].get("workflow_version") == 2:
+        plan_event = next(
+            (event for event in reversed(events) if event["type"] == "PLAN_APPROVED"),
+            None,
+        )
+        if plan_event is None:
+            return
+        plan_path = job_dir / plan_event["plan_path"]
+        if plan_path.is_symlink() or not plan_path.is_file():
+            raise ConfigurationError("approved slice plan is missing or invalid")
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        passed = {}
+        for event in events:
+            if (
+                event["type"] != "SLICE_GATE_RECORDED"
+                or event["verdict"] not in {"PASS", "PASS_WITH_EXCEPTION"}
+            ):
+                continue
+            item = next(
+                item
+                for feature in plan["features"]
+                for item in feature["slices"]
+                if item["id"] == event["slice_id"]
+            )
+            builder = next(
+                (
+                    candidate
+                    for candidate in reversed(events)
+                    if candidate["type"] == "BUILDER_ATTEMPT_COMPLETED"
+                    and candidate.get("slice_id") == event["slice_id"]
+                    and candidate.get("commit_sha") == event["head_sha"]
+                    and candidate.get("outcome") == "OK"
+                ),
+                None,
+            )
+            passed[event["slice_id"]] = {
+                "commit_sha": event["head_sha"],
+                "test_ids": item["test_ids"],
+                "handoff": (
+                    builder["handoff"] if builder is not None
+                    else "No Builder handoff was recorded."
+                ),
+            }
+    else:
+        approval = next(
+            (
+                event
+                for event in events
+                if event["type"] == "JOB_STATE_CHANGED"
+                and event.get("from") == "TESTS_RED_OK"
+                and event.get("to") == "BUILDING"
+            ),
+            None,
+        )
+        if approval is None:
+            return
+        plan = _approved_plan(job_dir)
+        passed = {
+            event["slice_id"]: event
             for event in events
-            if event["type"] == "JOB_STATE_CHANGED"
-            and event.get("from") == "TESTS_RED_OK"
-            and event.get("to") == "BUILDING"
-        ),
-        None,
-    )
-    if approval is None:
-        return
-    plan = _approved_plan(job_dir)
-    passed = {
-        event["slice_id"]: event
-        for event in events
-        if event["type"] == "SLICE_PASSED"
-    }
+            if event["type"] == "SLICE_PASSED"
+        }
     features = []
     progress_lines = ["# Job progress", ""]
     next_slice = None
@@ -1822,7 +2067,12 @@ def _write_job_projections(job_dir, events):
         (
             event
             for event in reversed(events)
-            if event["type"] in {"FINAL_GATE_STARTED", "FINAL_GATE_COMPLETED"}
+            if event["type"]
+            in {
+                "FINAL_GATE_STARTED",
+                "FINAL_GATE_COMPLETED",
+                "FINAL_GATE_RECORDED",
+            }
         ),
         None,
     )
@@ -2141,7 +2391,9 @@ def _validate_slice_failure_state(job, event, previous):
     return previous["type"] == "RUN_FINISHED" and previous.get("failure_stage") == "initializer_script"
 
 
-def _validate_initializer_failure_event(job_dir, event, previous):
+def _validate_initializer_failure_event(
+    job_dir, event, previous, workflow_version=1, events=()
+):
     attempt_id = event.get("attempt_id")
     if (
         not isinstance(attempt_id, str)
@@ -2164,7 +2416,7 @@ def _validate_initializer_failure_event(job_dir, event, previous):
         or previous.get("profile") != event.get("profile")
     ):
         raise ConfigurationError("invalid initializer failure metadata")
-    _validate_initializer_attempt(job_dir, event)
+    _validate_initializer_attempt(job_dir, event, workflow_version, events)
     run_dir = event.get("run_dir")
     if run_dir is not None:
         if not isinstance(run_dir, str) or re.fullmatch(r"runs/[1-9][0-9]*", run_dir) is None:
@@ -2174,11 +2426,29 @@ def _validate_initializer_failure_event(job_dir, event, previous):
             raise ConfigurationError("initializer diagnostics are missing or invalid")
 
 
+def _verify_workflow_2_checkpoint(factory_root, job_dir, current):
+    if current.get("workflow_version") != 2:
+        return
+    from .red import require_verified_checkpoint
+
+    _, events = _read_event_log(job_dir / "events.jsonl", job_dir.name)
+    require_verified_checkpoint(factory_root, job_dir, current, events)
+
+
 def register_slice_plan(factory_root, job_id, plan_path, init_script_path, approved):
     if not approved:
         raise ConfigurationError("slice plan registration requires explicit --approve")
     if init_script_path is None:
         raise ConfigurationError("slice plan registration requires --init-script")
+    _, workflow_dir = _job_location(factory_root, job_id)
+    with _job_lock(workflow_dir):
+        workflow_version = _read_job_contents(workflow_dir, workflow_dir.name).get(
+            "workflow_version"
+        )
+    if workflow_version == 2:
+        from .gate2 import approve_plan
+
+        return approve_plan(Path(factory_root), job_id, plan_path, init_script_path)
 
     def read_source(path, label):
         source = Path(path)
@@ -2217,6 +2487,7 @@ def register_slice_plan(factory_root, job_id, plan_path, init_script_path, appro
         job = JobRecord.model_validate(current["job"])
         if job.state != "TESTS_RED_OK":
             raise ConfigurationError("slice plan approval requires TESTS_RED_OK")
+        _verify_workflow_2_checkpoint(factory_root, job_dir, current)
         if current["last_event"]["type"] != "INITIALIZER_RUN_COMPLETED":
             raise ConfigurationError("slice plan approval requires a completed initializer run")
         if job.worktree_status != "attached" or not job.worktree_path:
@@ -2396,6 +2667,7 @@ def initialize_job(factory_root, job_id, profile_name):
         job = JobRecord.model_validate(current["job"])
         if job.state != "TESTS_RED_OK":
             raise ConfigurationError("initializer requires TESTS_RED_OK")
+        _verify_workflow_2_checkpoint(factory_root, job_dir, current)
         if current["last_event"]["type"] in {
             "INITIALIZER_RUN_STARTED",
             "INITIALIZER_RUN_COMPLETED",
@@ -2412,9 +2684,6 @@ def initialize_job(factory_root, job_id, profile_name):
         worktree = Path(job.worktree_path)
         if worktree.is_symlink() or not worktree.is_dir():
             raise ConfigurationError("initializer worktree is missing or invalid")
-        from .gate import _read_scope_manifest
-
-        scope = _read_scope_manifest(job_dir, worktree)
         if _run_git(
             worktree,
             ["status", "--porcelain", "--untracked-files=all", "--ignored"],
@@ -2422,10 +2691,31 @@ def initialize_job(factory_root, job_id, profile_name):
         ):
             raise FactoryError("initializer requires a clean worktree")
 
-        spec_content = (job_dir / "spec.md").read_bytes()
-        tests_content = (job_dir / "tests.json").read_bytes()
+        if current.get("workflow_version") == 2:
+            from .gate2 import _inputs
+
+            events = _read_event_log(job_dir / "events.jsonl", job_id)[1]
+            g0, g1, _, parsed_scope = _inputs(job_dir, events)
+            spec_path = job_dir / g0["spec_path"]
+            scope_path = job_dir / g0["scope_path"]
+            spec_content = spec_path.read_bytes()
+            tests_content = (job_dir / g1["manifest_path"]).read_bytes()
+            scope = parsed_scope["allowed_paths"]
+        else:
+            from .gate import _read_scope_manifest
+
+            scope = _read_scope_manifest(job_dir, worktree)
+            spec_path = job_dir / "spec.md"
+            scope_path = job_dir / "scope.json"
+            spec_content = spec_path.read_bytes()
+            tests_content = (job_dir / "tests.json").read_bytes()
         tests = json.loads(tests_content, object_pairs_hook=_strict_json_object)
-        task_content = _initializer_task(spec_content, tests, scope).encode("utf-8")
+        task_content = _initializer_task(
+            spec_content,
+            tests,
+            scope,
+            2 if current.get("workflow_version") == 2 else 1,
+        ).encode("utf-8")
         initializer_dir = job_dir / "initializer"
         if initializer_dir.is_symlink() or (
             initializer_dir.exists() and not initializer_dir.is_dir()
@@ -2453,7 +2743,7 @@ def initialize_job(factory_root, job_id, profile_name):
             attempt_dir.rmdir()
             raise
 
-        scope_sha256 = hashlib.sha256((job_dir / "scope.json").read_bytes()).hexdigest()
+        scope_sha256 = hashlib.sha256(scope_path.read_bytes()).hexdigest()
         task_sha256 = hashlib.sha256(task_content).hexdigest()
         start_event = {
             "seq": current["last_event"]["seq"] + 1,
@@ -2571,7 +2861,7 @@ def initialize_job(factory_root, job_id, profile_name):
         ).encode("utf-8")
         compile(proposal["init_script"], ".factory/init.py", "exec")
         script_content = proposal["init_script"].encode("utf-8")
-        if hashlib.sha256((job_dir / "scope.json").read_bytes()).hexdigest() != scope_sha256:
+        if hashlib.sha256(scope_path.read_bytes()).hexdigest() != scope_sha256:
             raise ConfigurationError("approved scope changed during initializer session")
         plan_path = attempt_dir / "slice-plan.json"
         script_path = attempt_dir / "init.py"
@@ -2761,8 +3051,10 @@ def attach_worktree(factory_root, job_id, branch):
     with _job_lock(job_dir):
         current = _read_job_contents(job_dir, job_id)
         job = JobRecord.model_validate(current["job"])
-        if job.state != "SPEC_APPROVED":
-            raise FactoryError("worktree attach requires SPEC_APPROVED")
+        is_v2 = current.get("workflow_version") == 2
+        required_state = "DRAFT_SPEC" if is_v2 else "SPEC_APPROVED"
+        if job.state != required_state:
+            raise FactoryError(f"worktree attach requires {required_state}")
         if job.worktree_status != "not_attached":
             raise FactoryError(
                 f"worktree cannot be attached from status: {job.worktree_status}"
@@ -2833,13 +3125,19 @@ def attach_worktree(factory_root, job_id, branch):
             ["worktree", "add", "--", str(worktree_path), branch],
             "attach local branch",
         )
-        return _record_worktree_event(
+        attached = _record_worktree_event(
             job_dir,
             current,
             "WORKTREE_ATTACH_COMPLETED",
             "Worktree attached",
             {"worktree_status": "attached"},
         )
+    if not is_v2:
+        return attached
+
+    from .baseline import run_baseline
+
+    return run_baseline(factory_root, job_id, automatic=True)
 
 
 def repair_worktree(factory_root, job_id):
@@ -3054,6 +3352,23 @@ def _record_slice_event(job_dir, current, event_type, reason, details):
     return _persist_event(job_dir, event, job)
 
 
+def _record_builder_event(job_dir, current, event_type, reason, details):
+    job = JobRecord.model_validate(current["job"])
+    timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    updated = job.model_copy(update={"updated_at": timestamp})
+    event = {
+        "seq": current["last_event"]["seq"] + 1,
+        "ts": timestamp,
+        "job_id": job.job_id,
+        "type": event_type,
+        "actor": getpass.getuser(),
+        "reason": reason,
+        "data": updated.model_dump(mode="json"),
+        **details,
+    }
+    return _persist_event(job_dir, event, updated)
+
+
 def _worktree_changes(worktree):
     return _run_git(
         worktree,
@@ -3062,9 +3377,9 @@ def _worktree_changes(worktree):
     )
 
 
-def _run_init_script(job_dir, worktree, config, run_id):
+def _run_init_script(job_dir, worktree, config, run_id, stored_script_path=None):
     script = worktree / ".factory" / "init.py"
-    stored_script = job_dir / "init.py"
+    stored_script = stored_script_path or job_dir / "init.py"
     if (
         script.is_symlink()
         or not script.is_file()
@@ -3119,6 +3434,14 @@ def _run_init_script(job_dir, worktree, config, run_id):
                         _close_process_tree(process)
                         process.kill()
                     exit_code = process.wait()
+                except KeyboardInterrupt:
+                    try:
+                        _terminate_process_tree(process)
+                    except (OSError, subprocess.SubprocessError):
+                        _close_process_tree(process)
+                        process.kill()
+                    process.wait()
+                    raise
                 finally:
                     _close_process_tree(process)
     except OSError as io_error:
@@ -3139,6 +3462,9 @@ def _slice_task(spec, feature, item, tests, scope, handoff, history):
     selected_tests = [
         test for test in tests["tests"] if test["id"] in item["test_ids"]
     ]
+    acceptance = item.get("acceptance_criteria", item.get("acceptance"))
+    if not isinstance(acceptance, list):
+        raise ConfigurationError("slice acceptance criteria are missing or invalid")
     return (
         "Implement exactly one approved Software Factory slice using TDD. Start with "
         "the failing acceptance test, run it to confirm RED, make the smallest surgical "
@@ -3151,7 +3477,7 @@ def _slice_task(spec, feature, item, tests, scope, handoff, history):
         f"Slice: {item['id']}\n"
         f"Goal: {item['goal']}\n"
         f"Paths: {json.dumps(item['paths'])}\n"
-        f"Acceptance criteria: {json.dumps(item['acceptance'])}\n"
+        f"Acceptance criteria: {json.dumps(acceptance)}\n"
         f"Registered tests: {json.dumps(selected_tests, sort_keys=True)}\n"
         f"Approved scope: {json.dumps(scope)}\n\n"
         "Locked specification:\n"
@@ -3580,6 +3906,496 @@ def _complete_final_gate(factory_root, job_dir, job_id):
     )
 
 
+def _recover_v2_builder(job_dir, worktree, start, feature, item, plan_event):
+    head_before = start["head_before"]
+    head_after = _run_git(
+        worktree, ["rev-parse", "HEAD"], "resolve interrupted Builder commit"
+    )
+    if head_after == head_before:
+        raise FactoryError("interrupted Builder has no verifiable commit")
+    if _run_git(
+        worktree,
+        ["merge-base", head_before, head_after],
+        "verify interrupted Builder ancestry",
+    ) != head_before:
+        raise FactoryError("interrupted Builder commit is not based on its recorded HEAD")
+    if _run_git(
+        worktree,
+        ["rev-list", "--count", f"{head_before}..{head_after}"],
+        "count interrupted Builder commits",
+    ) != "1":
+        raise FactoryError("interrupted Builder does not have exactly one new commit")
+    if _worktree_changes(worktree):
+        raise FactoryError("interrupted Builder worktree is dirty")
+    target_script = worktree / ".factory" / "init.py"
+    stored_script = job_dir / plan_event["init_script_path"]
+    if (
+        target_script.is_symlink()
+        or not target_script.is_file()
+        or stored_script.is_symlink()
+        or not stored_script.is_file()
+        or hashlib.sha256(target_script.read_bytes()).hexdigest()
+        != start["init_script_sha256"]
+        or hashlib.sha256(stored_script.read_bytes()).hexdigest()
+        != start["init_script_sha256"]
+    ):
+        raise FactoryError("interrupted Builder changed the approved initializer script")
+    task_path = job_dir / start["task_path"]
+    if (
+        task_path.is_symlink()
+        or not task_path.is_file()
+        or hashlib.sha256(task_path.read_bytes()).hexdigest() != start["task_sha256"]
+    ):
+        raise FactoryError("interrupted Builder task snapshot is missing or changed")
+    return {
+        "run_id": start["run_id"],
+        "feature_id": feature["id"],
+        "slice_id": item["id"],
+        "outcome": "OK",
+        "run_dir": None,
+        "session_id": None,
+        "task_sha256": start["task_sha256"],
+        "recovered": True,
+        "commit_sha": head_after,
+        "test_ids": item["test_ids"],
+        "handoff": (
+            "Recovered the committed slice after an interruption; "
+            "no Builder handoff was recorded."
+        ),
+    }
+
+
+def _execute_v2_builder(
+    job_dir,
+    job_id,
+    worktree,
+    config,
+    profile,
+    start,
+    feature,
+    item,
+    init_script_path,
+    init_script_content,
+    task_content,
+):
+    factory_dir = worktree / ".factory"
+    script_file = factory_dir / "init.py"
+    task_file = factory_dir / "task.md"
+    stored_script_hash = hashlib.sha256(init_script_content).hexdigest()
+    if (
+        factory_dir.is_symlink()
+        or not factory_dir.is_dir()
+        or script_file.is_symlink()
+        or not script_file.is_file()
+        or hashlib.sha256(script_file.read_bytes()).hexdigest() != stored_script_hash
+        or task_file.is_symlink()
+        or task_file.exists()
+    ):
+        raise FactoryError("Builder setup paths are missing or already exist")
+
+    failure_stage = None
+    failure_reason = None
+    outcome = "ERROR"
+    try:
+        _run_init_script(
+            job_dir,
+            worktree,
+            config,
+            start["run_id"],
+            stored_script_path=init_script_path,
+        )
+    except (ConfigurationError, FactoryError, OSError) as error:
+        failure_stage = "initializer_script"
+        failure_reason = str(error)
+
+    result = None
+    runner_error = None
+    task_unchanged = False
+    if failure_reason is None:
+        try:
+            if _worktree_changes(worktree):
+                raise FactoryError("initializer script changed the target worktree")
+            if _run_git(
+                worktree, ["rev-parse", "HEAD"], "verify initializer HEAD"
+            ) != start["head_before"]:
+                raise FactoryError("initializer script changed HEAD")
+            if (
+                script_file.is_symlink()
+                or not script_file.is_file()
+                or hashlib.sha256(script_file.read_bytes()).hexdigest()
+                != stored_script_hash
+            ):
+                raise FactoryError("initializer script changed its approved target")
+        except (ConfigurationError, FactoryError, OSError) as error:
+            failure_stage = "initializer_script"
+            failure_reason = str(error)
+    if failure_reason is None:
+        try:
+            _write_durable_artifact(task_file, task_content)
+            from .runner import run_agent
+
+            result = run_agent(
+                profile.agent,
+                profile,
+                task_file,
+                worktree,
+                f"build-{job_id[:8]}-{item['id']}",
+            )
+        except (ConfigurationError, FactoryError, OSError) as error:
+            runner_error = str(error)
+        finally:
+            if task_file.is_file() and not task_file.is_symlink():
+                try:
+                    task_unchanged = task_file.read_bytes() == task_content
+                    if task_unchanged:
+                        task_file.unlink()
+                except OSError:
+                    task_unchanged = False
+
+    run_dir_relative = None
+    session_id = None
+    commit_sha = None
+    handoff = None
+    if failure_reason is None:
+        if result is None:
+            outcome = "ERROR"
+            failure_stage = "runner"
+            failure_reason = runner_error or "Builder Runner failed"
+        else:
+            outcome = result.outcome
+            session_id = result.session_id
+            run_dir, run_dir_relative = _slice_runner_artifacts(job_dir, result)
+            if not task_unchanged:
+                outcome = "ERROR"
+                failure_stage = "runner"
+                failure_reason = "Builder changed or removed its task file"
+            elif outcome == "OK":
+                try:
+                    if _worktree_changes(worktree):
+                        raise FactoryError("Builder left uncommitted worktree changes")
+                    if (
+                        script_file.is_symlink()
+                        or not script_file.is_file()
+                        or hashlib.sha256(script_file.read_bytes()).hexdigest()
+                        != stored_script_hash
+                    ):
+                        raise FactoryError("Builder changed the approved initializer script")
+                    if run_dir is None:
+                        raise ConfigurationError("Builder Runner artifacts are missing or invalid")
+                    head_before = start["head_before"]
+                    commit_sha = _run_git(
+                        worktree, ["rev-parse", "HEAD"], "resolve Builder commit"
+                    )
+                    if commit_sha == head_before:
+                        raise FactoryError("Builder did not create a slice commit")
+                    if _run_git(
+                        worktree,
+                        ["merge-base", head_before, commit_sha],
+                        "verify Builder commit ancestry",
+                    ) != head_before:
+                        raise FactoryError("Builder commit is not based on its recorded HEAD")
+                    if _run_git(
+                        worktree,
+                        ["rev-list", "--count", f"{head_before}..{commit_sha}"],
+                        "count Builder commits",
+                    ) != "1":
+                        raise FactoryError("Builder did not create exactly one slice commit")
+                    handoff = _builder_handoff(Path(result.paths["stdout"]))
+                except (ConfigurationError, FactoryError, OSError) as error:
+                    outcome = "ERROR"
+                    failure_stage = "runner"
+                    failure_reason = str(error)
+            else:
+                failure_stage = "runner"
+                failure_reason = result.error or result.outcome
+
+    details = {
+        "run_id": start["run_id"],
+        "feature_id": feature["id"],
+        "slice_id": item["id"],
+        "outcome": outcome,
+        "run_dir": run_dir_relative,
+        "session_id": session_id,
+        "task_sha256": start["task_sha256"],
+        "recovered": False,
+    }
+    if outcome == "OK":
+        details.update(
+            {
+                "commit_sha": commit_sha,
+                "test_ids": item["test_ids"],
+                "handoff": handoff,
+            }
+        )
+    else:
+        details.update(
+            {
+                "failure_stage": failure_stage or "runner",
+                "failure_reason": failure_reason or "Builder failed without a diagnostic",
+            }
+        )
+
+    with _job_lock(job_dir):
+        current = _read_job_contents(job_dir, job_id)
+        if (
+            current["job"]["state"] != "BUILDING"
+            or current["last_event"]["type"] != "BUILDER_ATTEMPT_STARTED"
+            or current["last_event"].get("run_id") != start["run_id"]
+        ):
+            raise FactoryError("job changed during Builder session")
+        _record_builder_event(
+            job_dir,
+            current,
+            "BUILDER_ATTEMPT_COMPLETED",
+            "Builder session completed" if outcome == "OK" else "Builder session failed",
+            details,
+        )
+    if outcome != "OK":
+        raise FactoryError(
+            f"Builder attempt failed; inspect the recorded diagnostics: {failure_reason}"
+        )
+
+
+def _run_job_v2(factory_root, job_id, profile_name, config, profile):
+    from .gate2 import (
+        _inputs,
+        _passed_slices,
+        _worktree,
+        require_gate_attempt_available,
+        evaluate_gate_v2,
+    )
+    from .red import require_verified_checkpoint
+
+    job_id, job_dir = _job_location(factory_root, job_id)
+    while True:
+        build = None
+        gate = None
+        final_gate = None
+        with _job_lock(job_dir):
+            current = _read_job_contents(job_dir, job_id)
+            job = JobRecord.model_validate(current["job"])
+            if job.state == "REVIEW":
+                return current
+            _, events = _read_event_log(job_dir / "events.jsonl", job_id)
+            if job.state == "GATE":
+                if current["last_event"]["type"] == "GATE_ATTEMPT_STARTED":
+                    raise FactoryError(
+                        "final Gate attempt has no recorded result; automatic retry is not safe"
+                    )
+                checkpoint = require_verified_checkpoint(
+                    factory_root, job_dir, current, events
+                )
+                plan_event = next(
+                    event for event in reversed(events)
+                    if event["type"] == "PLAN_APPROVED"
+                )
+                require_gate_attempt_available(
+                    events, plan_event, "feature_validation", None
+                )
+                final_gate = plan_event["setup_commit"]
+            elif job.state == "BUILDING":
+                if current["last_event"]["type"] == "GATE_ATTEMPT_STARTED":
+                    raise FactoryError(
+                        "slice Gate attempt has no recorded result; automatic retry is not safe"
+                    )
+                checkpoint = require_verified_checkpoint(
+                    factory_root, job_dir, current, events
+                )
+                plan_event = next(
+                    event for event in reversed(events)
+                    if event["type"] == "PLAN_APPROVED"
+                )
+                plan_path = job_dir / plan_event["plan_path"]
+                plan_content = plan_path.read_bytes()
+                if hashlib.sha256(plan_content).hexdigest() != plan_event["plan_sha256"]:
+                    raise ConfigurationError("approved slice plan changed")
+                plan = json.loads(plan_content, object_pairs_hook=_strict_json_object)
+                ordered = [
+                    (feature, item)
+                    for feature in plan["features"]
+                    for item in feature["slices"]
+                ]
+                passed = _passed_slices(events, plan_event["seq"])
+                if len(passed) >= len(ordered):
+                    raise ConfigurationError(
+                        "BUILDING job has no pending slice; journal requires human review"
+                    )
+                feature, item = ordered[len(passed)]
+                g0, g1, _, parsed_scope = _inputs(job_dir, events)
+                _, worktree = _worktree(factory_root, job)
+                if worktree.is_symlink() or not worktree.is_dir():
+                    raise ConfigurationError("slice worktree is missing or invalid")
+                expected_base = (
+                    passed[-1]["head_sha"] if passed else plan_event["setup_commit"]
+                )
+                require_gate_attempt_available(events, plan_event, "slice", item["id"])
+                latest = current["last_event"]
+                if latest["type"] == "BUILDER_ATTEMPT_STARTED":
+                    recovered_details = _recover_v2_builder(
+                        job_dir, worktree, latest, feature, item, plan_event
+                    )
+                    _record_builder_event(
+                        job_dir,
+                        current,
+                        "BUILDER_ATTEMPT_COMPLETED",
+                        f"Recovered committed slice {item['id']}",
+                        recovered_details,
+                    )
+                    gate = (expected_base, item["id"])
+                elif (
+                    latest["type"] == "BUILDER_ATTEMPT_COMPLETED"
+                    and latest.get("outcome") == "OK"
+                    and latest.get("slice_id") == item["id"]
+                ):
+                    gate = (expected_base, item["id"])
+                else:
+                    if _worktree_changes(worktree):
+                        raise FactoryError(
+                            "slice requires a clean worktree before Builder execution"
+                        )
+                    head_before = _run_git(
+                        worktree, ["rev-parse", "HEAD"], "resolve Builder starting commit"
+                    )
+                    if _run_git(
+                        worktree,
+                        ["merge-base", expected_base, head_before],
+                        "verify Builder starting commit ancestry",
+                    ) != expected_base:
+                        raise FactoryError(
+                            "Builder worktree does not descend from the current Gate base"
+                        )
+                    factory_dir = worktree / ".factory"
+                    if (
+                        factory_dir.is_symlink()
+                        or not factory_dir.is_dir()
+                        or (factory_dir / "init.py").is_symlink()
+                        or not (factory_dir / "init.py").is_file()
+                        or hashlib.sha256(
+                            (factory_dir / "init.py").read_bytes()
+                        ).hexdigest()
+                        != plan_event["init_script_sha256"]
+                        or (factory_dir / "task.md").exists()
+                        or (factory_dir / "task.md").is_symlink()
+                    ):
+                        raise ConfigurationError(
+                            "Builder setup paths are missing or already exist"
+                        )
+                    manifest = json.loads(
+                        (job_dir / g1["manifest_path"]).read_bytes(),
+                        object_pairs_hook=_strict_json_object,
+                    )
+                    handoff = ""
+                    if passed:
+                        previous_slice = passed[-1]["slice_id"]
+                        previous_builder = next(
+                            (
+                                event for event in reversed(events)
+                                if event["type"] == "BUILDER_ATTEMPT_COMPLETED"
+                                and event.get("slice_id") == previous_slice
+                                and event.get("outcome") == "OK"
+                            ),
+                            None,
+                        )
+                        if previous_builder is not None:
+                            handoff = previous_builder["handoff"]
+                    history = _run_git(
+                        worktree, ["log", "-5", "--oneline"], "read recent Git history"
+                    )
+                    task_content = _slice_task(
+                        (job_dir / g0["spec_path"]).read_bytes(),
+                        feature,
+                        item,
+                        manifest,
+                        parsed_scope["allowed_paths"],
+                        handoff,
+                        history,
+                    ).encode("utf-8")
+                    run_id = str(uuid4())
+                    runs_dir = job_dir / "slice-runs"
+                    if runs_dir.is_symlink() or (
+                        runs_dir.exists() and not runs_dir.is_dir()
+                    ):
+                        raise FactoryError("invalid slice run artifact directory")
+                    runs_dir.mkdir(exist_ok=True)
+                    attempt_dir = runs_dir / run_id
+                    attempt_dir.mkdir()
+                    task_snapshot = attempt_dir / "task.md"
+                    _write_durable_artifact(task_snapshot, task_content)
+                    script_content = (job_dir / plan_event["init_script_path"]).read_bytes()
+                    start = _record_builder_event(
+                        job_dir,
+                        current,
+                        "BUILDER_ATTEMPT_STARTED",
+                        f"Started slice {item['id']}",
+                        {
+                            "run_id": run_id,
+                            "feature_id": feature["id"],
+                            "slice_id": item["id"],
+                            "profile": profile_name,
+                            "head_before": head_before,
+                            "plan_seq": plan_event["seq"],
+                            "plan_sha256": plan_event["plan_sha256"],
+                            "init_script_sha256": plan_event["init_script_sha256"],
+                            "task_path": task_snapshot.relative_to(job_dir).as_posix(),
+                            "task_sha256": hashlib.sha256(task_content).hexdigest(),
+                        },
+                    )
+                    build = (
+                        worktree,
+                        start["last_event"],
+                        feature,
+                        item,
+                        job_dir / plan_event["init_script_path"],
+                        script_content,
+                        task_content,
+                    )
+            else:
+                raise ConfigurationError("v2 job run requires BUILDING, GATE or REVIEW")
+
+        if build is not None:
+            _execute_v2_builder(
+                job_dir,
+                job_id,
+                build[0],
+                config,
+                profile,
+                build[1],
+                build[2],
+                build[3],
+                build[4],
+                build[5],
+                build[6],
+            )
+            continue
+        if final_gate is not None:
+            result = evaluate_gate_v2(
+                factory_root,
+                job_id,
+                final_gate,
+                "full",
+                None,
+                record=True,
+            )
+            if result.verdict not in {"PASS", "PASS_WITH_EXCEPTION"}:
+                raise FactoryError(
+                    f"final Gate failed; inspect {result.report_path}"
+                )
+            continue
+        if gate is not None:
+            result = evaluate_gate_v2(
+                factory_root,
+                job_id,
+                gate[0],
+                "fast",
+                gate[1],
+                record=True,
+            )
+            if result.verdict not in {"PASS", "PASS_WITH_EXCEPTION"}:
+                raise FactoryError(
+                    f"slice Gate failed; inspect {result.report_path}"
+                )
+
+
 def run_job(factory_root, job_id, profile_name):
     factory_root = Path(factory_root).resolve()
     job_id, job_dir = _job_location(factory_root, job_id)
@@ -3590,6 +4406,9 @@ def run_job(factory_root, job_id, profile_name):
     with _job_lock(job_dir):
         current = _read_job_contents(job_dir, job_id)
         state = current["job"]["state"]
+        workflow_version = current.get("workflow_version")
+    if workflow_version == 2:
+        return _run_job_v2(factory_root, job_id, profile_name, config, profile)
     if state == "GATE":
         return _complete_final_gate(factory_root, job_dir, job_id)
     if state == "REVIEW":

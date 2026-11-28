@@ -64,7 +64,11 @@ class GateCliTests(unittest.TestCase):
         )
         self._git("add", ".factory/protected.txt", ".factory/checks.py")
         self._git("commit", "--quiet", "-m", "add project checks")
-        self._git("push", "--quiet", "origin", "main")
+        self._git(
+            "--git-dir", str(self.target_repo.parent / "remote.git"),
+            "fetch", "--quiet", str(self.target_repo),
+            "refs/heads/main:refs/heads/main",
+        )
         self._git("checkout", "--quiet", self.branch)
         self._git("merge", "--quiet", "--no-edit", "main")
         self._git("checkout", "--quiet", "main")
@@ -117,6 +121,20 @@ class GateCliTests(unittest.TestCase):
         self.assertTrue((report_path.parent / "checks.stderr.txt").is_file())
         self.assertEqual((self.job_dir / "job.json").read_bytes(), job_snapshot)
         self.assertEqual((self.job_dir / "events.jsonl").read_bytes(), event_log)
+
+    def test_gate_cli_rejects_record_option(self):
+        result = self._run_cli(
+            "job",
+            "gate",
+            self.job_id,
+            "--base",
+            self.job["base_sha"],
+            "--mode",
+            "fast",
+            "--record",
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unrecognized arguments: --record", result.stderr)
 
     def test_scope_violation_fails_and_skips_checks(self):
         outside_scope = self.worktree / "unapproved.txt"

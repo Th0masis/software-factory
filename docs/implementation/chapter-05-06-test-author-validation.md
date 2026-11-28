@@ -99,7 +99,8 @@ Each approved adapter config identifies the build/test executables and interpret
 repository-relative dependency and configuration files whose identity matters. Before each
 attempt, the Factory records:
 
-- OS/platform and the interpreter and declared tools' executable identities and exact versions;
+- OS/platform and the project interpreter and declared tools' executable identities and exact versions;
+- the resolved path, SHA-256, and exact version of the Factory interpreter used to launch its adapter;
 - SHA-256 of the approved adapter and of its approved configuration, including commands and
   selection rules;
 - for each declared dependency/configuration path, its relative path and SHA-256 of its bytes.
@@ -112,9 +113,10 @@ invocation and working directory separately; do not include mode-specific argume
 paths in the environment hash, or `full` and `slice` could never match. This does not inventory
 all installed dependencies, ignored files, or external services; those limitations remain visible.
 
-If the recorded relevant environment or HEAD changes before Test Author begins, a new full
-baseline is required. If G0 was already approved, a person must approve G0 again against the new
-accepted baseline, even if only the environment changed. For a later exception match, a different
+If the recorded relevant environment or HEAD changes before any Test Author session, including
+an explicit restart, a new full baseline is required. If G0 was already approved, a person must
+approve G0 again against the new accepted baseline, even if only the environment changed. Recheck
+these inputs before every restart; do not reuse a stale G0. For a later exception match, a different
 or unavailable environment identity blocks automatic reuse and requires human review.
 
 ## 4. Checks adapter v2
@@ -250,7 +252,9 @@ attempt stays `FAIL`; G0 is blocked until repair plus a new full baseline or a d
 every eligible failing test by an explicit human exception. That separate disposition is
 `PASS_WITH_EXCEPTION` and refers to the failed report and all approvals. Only then does
 `job_base_sha` become the accepted `candidate_sha`. A failed build, infrastructure error, missing
-or skipped required check, incomplete test, or invalid report is not waivable.
+or skipped required check, incomplete test, or invalid report is not waivable. An attempt with any
+such non-waivable failure is ineligible for exception approval; do not persist partial
+`EXCEPTION_APPROVED` events for it.
 
 ### 5.2 Exception evidence and approval
 
@@ -322,8 +326,9 @@ accepted baseline disposition and environment identity. Scope input is a factory
 artifact with exactly `schema_version: 2`, non-empty `allowed_paths`, and non-empty
 `test_paths` arrays using the existing safe glob rules. Every concrete candidate test path must
 match both arrays; hard protected Factory/config paths cannot be overridden. G0 stores and hashes
-the exact scope input and spec. Persist their hashes and actor. If the accepted
-baseline changes after G0, preserve the old approval but mark it invalid and require a new G0.
+the exact scope input and spec. Persist their hashes and actor. Any new baseline attempt started
+after G0 invalidates that G0, even if the attempt fails or is interrupted. Preserve the old
+approval; require a newly accepted baseline and a fresh G0 before Test Author can start again.
 G0 is durable even if the automatically launched Test Author subsequently fails; the command
 reports that failure and the job awaits human action.
 
@@ -331,7 +336,8 @@ reports that failure and the job awaits human action.
 
 After G0, the orchestrator starts one automatic Test Author session using a configured dedicated
 profile. The agent receives the approved spec, conventions, and test-path scope. A different model
-family is optional. Do not grant the profile direct commit or push permission. Post-run checks
+family is optional. The effective tool policy must deny direct commit and push tools; a higher-level
+policy deny is sufficient, and a duplicate profile-local deny is not required. Post-run checks
 must detect HEAD changes and out-of-scope writes, but cannot undo a push or provide OS isolation;
 do not claim that tool-denial settings alone guarantee prevention of indirect commands.
 
@@ -521,17 +527,34 @@ each referenced immutable artifact is bound by SHA-256:
 | `TEST_AUTHOR_STARTED` | run ID, G0 reference, base SHA, profile, immutable task hash |
 | `TEST_AUTHOR_COMPLETED` | run ID, outcome, run artifact references/hashes, candidate manifest hash if valid |
 | `G1_APPROVED` | G0 reference, candidate manifest/diff hashes, approved path/content hashes, actor |
-| `RED_COMPLETED` | attempt ID, G1 reference, request/report hashes, base SHA, actual outcome |
+| `RED_STARTED` | unique attempt ID, G1 reference, base SHA, manifest/environment/request hashes |
+| `RED_COMPLETED` | attempt ID and `RED_STARTED` reference, request/report hashes, base SHA, actual outcome |
 | `CHECKPOINT_STARTED` | G1/red references, parent SHA, exact paths and content hashes |
 | `CHECKPOINT_COMPLETED` | intent reference, verified checkpoint SHA, parent SHA, path/content hashes |
 | `TEST_RETIREMENT_APPROVED` | baseline report hash, old ID, optional replacement ID, reason, actor, scope/spec revision |
+| `GATE_ATTEMPT_STARTED` | attempt ID, gate type, nullable slice ID, plan sequence, comparison base SHA |
 | `GATE_REVIEW_APPROVED` | gate stage, nullable slice ID, exhausted batch and attempt IDs, reason, actor |
-| Slice/final Gate events | attempt ID, report path/hash, exact bases/head, actual verdict and active approval IDs |
+| `SLICE_GATE_RECORDED` | started attempt reference, report path/hash, exact bases/head, actual verdict and active approval IDs |
+| `FINAL_GATE_RECORDED` | started attempt reference, report path/hash, exact bases/head, actual verdict and active approval IDs |
 
 All IDs are unique in their scope; events are appended and fsynced under the existing job lock
-before projections or dependent work. Replay validates workflow version, event order, references,
-hashes, legal state, and verdicts. Unknown, contradictory, incomplete, or altered evidence fails
-closed. A partial journal tail is not silently discarded.
+before projections or dependent work. A red attempt must persist `RED_STARTED` before invoking the
+adapter, and its completion must reference that start. An unresolved `RED_STARTED` blocks another
+red launch until explicit recovery proves the earlier attempt is no longer running and validates
+the worktree; otherwise stop for human review.
+
+For Gate progression, persist `GATE_ATTEMPT_STARTED` after stage/environment validation and before
+worktree, scope, or approved-test preflight. A recorded Gate event must immediately follow and
+reference its own start. The durable start consumes a slot even if a later preflight or interruption
+prevents a report; diagnostic Gate invocations do not create a start event. Replay validates
+workflow version, event order, references, hashes, legal state, and verdicts. Unknown,
+contradictory, incomplete, or altered evidence fails closed. A partial journal tail is not silently
+discarded.
+
+Older v2 journals without `GATE_ATTEMPT_STARTED` remain invalid for normal replay and progression.
+The read-only `job journal inspect` command may display their raw history as `legacy/unverified`;
+it must not write snapshots or projections, establish trusted state, or authorize resume, Gate, or
+any other mutation.
 
 For workflow v2:
 
@@ -548,8 +571,9 @@ For workflow v2:
 | `GATE`, passing final Gate | Enter `REVIEW`, retaining the exact verdict and evidence |
 
 Failures preserve evidence and stop or escalate to `NEEDS_HUMAN`; resume restores the prior state
-only after its prerequisites are revalidated. A new accepted baseline after G0 invalidates that
-G0 and requires a fresh G0 approval event before Test Author; earlier events are not overwritten.
+only after its prerequisites are revalidated. Any new baseline attempt started after G0, including
+a failed or interrupted attempt, invalidates that G0. A newly accepted baseline and a fresh G0
+approval are required before Test Author; earlier events are not overwritten.
 An interrupted baseline is not successful and requires an explicit new attempt. A valid report
 without its event may be finalized only if all attempt inputs and outputs are provably identical;
 otherwise stop, never infer success from a partial artifact.
@@ -557,7 +581,8 @@ otherwise stop, never infer success from a partial artifact.
 An interrupted or failed Test Author does not trigger an automatic retry. Preserve its logs and
 failed run record. For an explicit human-requested restart, the person reviews the worktree and
 confirms exactly which new Test Author files to discard. Factory may remove only listed, regular,
-new files under approved test scope whose paths and hashes still match the reviewed snapshot; it
+new files under approved test scope whose paths and hashes still match the reviewed snapshot. A
+listed file already absent may be treated as already discarded; it is never recreated. Factory
 must not remove pre-existing, changed, ambiguous, or out-of-scope files. A clean initial snapshot
 and matching hashes do not independently prove who wrote a file; if ownership is uncertain, stop
 for manual resolution. Never reset Git or silently remove commits. Once the worktree is clean and
@@ -573,7 +598,8 @@ never replay an agent automatically or infer a passing Gate from missing or inco
 
 For v2, each slice and the final Gate have separate batches of at most three attempted Gate runs,
 including the initial attempt. A failed, errored, or interrupted started attempt consumes one
-slot; replaying its durable result does not consume another. `PASS` and `PASS_WITH_EXCEPTION`
+slot; replaying its durable result does not consume another. Exhausting a batch returns exit `3`
+and requires human Gate review before another progression attempt. `PASS` and `PASS_WITH_EXCEPTION`
 complete that stage. After three non-passing attempts, the orchestrator blocks further attempts
 for that stage until a person reviews the evidence and explicitly records `GATE_REVIEW_APPROVED`
 with a reason. That approval opens one new batch of up to three explicitly requested attempts.
@@ -601,15 +627,26 @@ factory job prepare JOB_ID --stage plan --path PLAN_PATH --init-script PATH --ap
 factory job run JOB_ID --profile PROFILE
 factory job gate JOB_ID --base SHA --mode fast|full [--slice SLICE_ID]
 factory job gate-review approve JOB_ID --stage slice|final [--slice SLICE_ID] --reason TEXT --approve
+factory job journal inspect JOB_ID
 factory job test-retirement approve JOB_ID --test TEST_ID [--replacement TEST_ID] --reason TEXT --approve
 ```
+
+`factory job gate` is state-neutral diagnostic execution only; it has no public `--record` option.
+The v2 orchestrator owns durable Gate progression and records its results. Exit `3` means a
+progression request was valid but its attempt batch is exhausted; no Gate runs. The journal
+inspector is read-only and its legacy output is never accepted as workflow state.
 
 Attachment automatically starts the baseline when an adapter is already approved. `baseline run`
 is an explicit new attempt after a failed/interrupted run, repair, environment change, or initial
 adapter approval; it is not an automatic retry. A person approves the spec only when an accepted
 baseline is valid. Its approval automatically starts Test Author. G1 accepts the exact
 Factory-generated candidate; an arbitrary externally authored manifest cannot substitute for it.
-The restart discard manifest lists reviewed paths and hashes and is subject to section 8.
+The restart discard manifest lists reviewed paths and hashes and is subject to section 8. The same
+`prepare --stage tests` command is state-dispatched: in `SPEC_APPROVED` it records G1 and starts
+red/checkpoint; in `TESTS_WRITTEN` it starts a new explicit red attempt; in `TESTS_RED_OK` it
+continues checkpoint recovery without rerunning red. The manifest must remain byte-identical.
+`--approve` authorizes the command; it does not create another G1. A completed checkpoint cannot
+be repeated.
 `--observed-attempt` is required only when reapproving the original fingerprint after an observed
 PASS. It binds that approval to the subsequent failed Gate evidence; it does not change that
 attempt's FAIL or bypass an exhausted Gate batch.

@@ -36,10 +36,6 @@ class JobCreateCliTests(unittest.TestCase):
             check=True,
         )
         subprocess.run(
-            ["git", "init", "--quiet", "--bare", "--initial-branch=main", str(remote_repo)],
-            check=True,
-        )
-        subprocess.run(
             ["git", "config", "user.name", "Factory Test"],
             cwd=target_repo,
             check=True,
@@ -57,14 +53,24 @@ class JobCreateCliTests(unittest.TestCase):
             check=True,
         )
         subprocess.run(
+            ["git", "clone", "--quiet", "--bare", str(target_repo), str(remote_repo)],
+            check=True,
+        )
+        subprocess.run(
             ["git", "remote", "add", "origin", str(remote_repo)],
             cwd=target_repo,
             check=True,
         )
         subprocess.run(
-            ["git", "push", "--quiet", "-u", "origin", "main"],
+            ["git", "fetch", "--quiet", "origin"],
             cwd=target_repo,
             check=True,
+        )
+        subprocess.run(
+            ["git", "branch", "--set-upstream-to=origin/main", "main"],
+            cwd=target_repo,
+            check=True,
+            capture_output=True,
         )
         project_config = target_repo / ".factory"
         project_config.mkdir()
@@ -95,6 +101,12 @@ class JobCreateCliTests(unittest.TestCase):
             text=True,
         )
 
+    def _make_legacy_job(self, factory_root, job_id):
+        events_path = factory_root / "jobs" / job_id / "events.jsonl"
+        event = json.loads(events_path.read_text(encoding="utf-8"))
+        event.pop("workflow_version")
+        events_path.write_text(json.dumps(event, sort_keys=True) + "\n", encoding="utf-8")
+
     def _prepare_approved_worktree_job(self, temp_root, branch="feature/widget"):
         factory_root, target_repo, env = self._prepare_repositories(temp_root)
         subprocess.run(
@@ -106,8 +118,8 @@ class JobCreateCliTests(unittest.TestCase):
             check=True,
         )
         subprocess.run(
-            ["git", "push", "--quiet", "origin", "main"],
-            cwd=target_repo,
+            ["git", "--git-dir", str(target_repo.parent / "remote.git"), "fetch", "--quiet",
+             str(target_repo), "refs/heads/main:refs/heads/main"],
             check=True,
         )
         subprocess.run(["git", "branch", branch], cwd=target_repo, check=True)
@@ -138,6 +150,7 @@ class JobCreateCliTests(unittest.TestCase):
             "Repair widget",
         )
         job_id = json.loads(created.stdout)["job_id"]
+        self._make_legacy_job(factory_root, job_id)
         spec_path = temp_root / "approved-spec.md"
         spec_path.write_bytes(b"# Approved specification\n")
         approved = self._run_cli(
@@ -1843,6 +1856,186 @@ class JobCreateCliTests(unittest.TestCase):
                 status["last_event"]["failure_stage"], "initializer_script"
             )
 
+    def test_new_workflow_attaches_before_g0_and_blocks_spec_without_baseline(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            factory_root, target_repo, env = self._prepare_repositories(Path(temp_dir))
+            subprocess.run(
+                ["git", "add", ".factory/project.json"], cwd=target_repo, check=True
+            )
+            subprocess.run(
+                ["git", "commit", "--quiet", "-m", "add project configuration"],
+                cwd=target_repo,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "branch", "feature/widget"], cwd=target_repo, check=True
+            )
+            created = self._run_cli(
+                factory_root, env, "job", "new", "--project", str(target_repo),
+                "--title", "Repair widget",
+            )
+            self.assertEqual(created.returncode, 0, created.stderr)
+            job_id = json.loads(created.stdout)["job_id"]
+            job_dir = factory_root / "jobs" / job_id
+            created_event = json.loads(
+                (job_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()[0]
+            )
+            self.assertEqual(created_event["workflow_version"], 2)
+
+            attached = self._run_cli(
+                factory_root, env, "job", "worktree", "attach", job_id,
+                "--branch", "feature/widget",
+            )
+            self.assertEqual(attached.returncode, 0, attached.stderr)
+            self.assertEqual(json.loads(attached.stdout)["job"]["state"], "DRAFT_SPEC")
+
+            spec_path = Path(temp_dir) / "spec.md"
+            spec_path.write_text(
+                "# Specification\n\n## Acceptance Criteria\n### feature-1\n- AC-001: works\n",
+                encoding="utf-8",
+            )
+            scope_path = Path(temp_dir) / "scope.json"
+            scope_path.write_text(
+                json.dumps(
+                    {"schema_version": 2, "allowed_paths": ["src/**"], "test_paths": ["tests/**"]}
+                ),
+                encoding="utf-8",
+            )
+            prepared = self._run_cli(
+                factory_root, env, "job", "prepare", job_id, "--stage", "spec",
+                "--path", str(spec_path), "--scope", str(scope_path), "--approve",
+            )
+            self.assertNotEqual(prepared.returncode, 0)
+            self.assertIn("baseline", prepared.stderr.lower())
+            self.assertFalse((job_dir / "spec.md").exists())
+            self.assertFalse((job_dir / "g0").exists())
+            status = self._run_cli(factory_root, env, "job", "status", job_id)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertEqual(json.loads(status.stdout)["job"]["state"], "DRAFT_SPEC")
+            events_path = job_dir / "events.jsonl"
+            events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+            events[-1]["workflow_version"] = 2
+            events_path.write_text(
+                "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+            )
+            invalid_events = events_path.read_bytes()
+            status = self._run_cli(factory_root, env, "job", "status", job_id)
+            self.assertEqual(status.returncode, 2)
+            self.assertIn("unexpected workflow version", status.stderr)
+            self.assertEqual(events_path.read_bytes(), invalid_events)
+
+    def test_status_rejects_unknown_workflow_versions_without_rewriting_artifacts(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            factory_root, target_repo, env = self._prepare_repositories(Path(temp_dir))
+            created = self._run_cli(
+                factory_root, env, "job", "new", "--project", str(target_repo),
+                "--title", "Repair widget",
+            )
+            self.assertEqual(created.returncode, 0, created.stderr)
+            job_dir = factory_root / "jobs" / json.loads(created.stdout)["job_id"]
+            events_path = job_dir / "events.jsonl"
+            snapshot_path = job_dir / "job.json"
+            created_event = json.loads(events_path.read_text(encoding="utf-8"))
+            original_snapshot = snapshot_path.read_bytes()
+
+            for version in (1, 3, True, None, "2"):
+                with self.subTest(version=version):
+                    created_event["workflow_version"] = version
+                    events_path.write_text(json.dumps(created_event) + "\n", encoding="utf-8")
+                    invalid_events = events_path.read_bytes()
+                    status = self._run_cli(
+                        factory_root, env, "job", "status", created_event["job_id"]
+                    )
+                    self.assertEqual(status.returncode, 2)
+                    self.assertIn("invalid workflow version", status.stderr)
+                    self.assertEqual(events_path.read_bytes(), invalid_events)
+                    self.assertEqual(snapshot_path.read_bytes(), original_snapshot)
+
+    def test_new_workflow_repairs_interrupted_pre_g0_attach(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            factory_root, target_repo, env = self._prepare_repositories(Path(temp_dir))
+            subprocess.run(
+                ["git", "add", ".factory/project.json"], cwd=target_repo, check=True
+            )
+            subprocess.run(
+                ["git", "commit", "--quiet", "-m", "add project configuration"],
+                cwd=target_repo, check=True,
+            )
+            subprocess.run(
+                ["git", "branch", "feature/widget"], cwd=target_repo, check=True
+            )
+            created = self._run_cli(
+                factory_root, env, "job", "new", "--project", str(target_repo),
+                "--title", "Repair widget",
+            )
+            self.assertEqual(created.returncode, 0, created.stderr)
+            job_id = json.loads(created.stdout)["job_id"]
+            remote_repo = target_repo.parent / "remote.git"
+            subprocess.run(
+                ["git", "remote", "set-url", "origin", str(remote_repo) + "-offline"],
+                cwd=target_repo, check=True,
+            )
+            interrupted = self._run_cli(
+                factory_root, env, "job", "worktree", "attach", job_id,
+                "--branch", "feature/widget",
+            )
+            self.assertEqual(interrupted.returncode, 1)
+            status = self._run_cli(factory_root, env, "job", "status", job_id)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertEqual(json.loads(status.stdout)["job"]["state"], "DRAFT_SPEC")
+            self.assertEqual(json.loads(status.stdout)["job"]["worktree_status"], "attaching")
+
+            subprocess.run(
+                ["git", "remote", "set-url", "origin", str(remote_repo)],
+                cwd=target_repo, check=True,
+            )
+            repaired = self._run_cli(
+                factory_root, env, "job", "worktree", "repair", job_id
+            )
+            self.assertEqual(repaired.returncode, 0, repaired.stderr)
+            self.assertEqual(json.loads(repaired.stdout)["job"]["state"], "DRAFT_SPEC")
+            self.assertEqual(json.loads(repaired.stdout)["job"]["worktree_status"], "attached")
+            self.assertEqual(json.loads(repaired.stdout)["last_event"]["type"], "WORKTREE_REPAIRED")
+            spec_path = Path(temp_dir) / "spec.md"
+            spec_path.write_text(
+                "## Acceptance Criteria\n### feature-1\n- AC-001: works\n", encoding="utf-8"
+            )
+            scope_path = Path(temp_dir) / "scope.json"
+            scope_path.write_text(
+                json.dumps(
+                    {"schema_version": 2, "allowed_paths": ["src/**"], "test_paths": ["tests/**"]}
+                ),
+                encoding="utf-8",
+            )
+            prepared = self._run_cli(
+                factory_root, env, "job", "prepare", job_id, "--stage", "spec",
+                "--path", str(spec_path), "--scope", str(scope_path), "--approve",
+            )
+            self.assertIn("baseline", prepared.stderr.lower())
+            self.assertFalse((factory_root / "jobs" / job_id / "spec.md").exists())
+
+    def test_v2_replay_rejects_legacy_spec_approval_without_baseline(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            factory_root, _, env, job_id, _, _ = self._prepare_approved_worktree_job(
+                Path(temp_dir)
+            )
+            job_dir = factory_root / "jobs" / job_id
+            events_path = job_dir / "events.jsonl"
+            events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+            events[0]["workflow_version"] = 2
+            events_path.write_text(
+                "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+            )
+            original_events = events_path.read_bytes()
+            original_spec = (job_dir / "spec.md").read_bytes()
+
+            status = self._run_cli(factory_root, env, "job", "status", job_id)
+
+            self.assertEqual(status.returncode, 2)
+            self.assertIn("baseline", status.stderr.lower())
+            self.assertEqual(events_path.read_bytes(), original_events)
+            self.assertEqual((job_dir / "spec.md").read_bytes(), original_spec)
+
     def test_new_creates_metadata_without_branch_or_worktree(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             factory_root, target_repo, env = self._prepare_repositories(Path(temp_dir))
@@ -1924,6 +2117,7 @@ class JobCreateCliTests(unittest.TestCase):
                 "Repair widget",
             )
             job_id = json.loads(created.stdout)["job_id"]
+            self._make_legacy_job(factory_root, job_id)
             spec_content = "# Repair widget\n\nApproved acceptance criteria.\n"
             spec_path = Path(temp_dir) / "approved-spec.md"
             spec_path.write_bytes(spec_content.encode("utf-8"))
@@ -1955,6 +2149,27 @@ class JobCreateCliTests(unittest.TestCase):
                 ),
                 spec_content,
             )
+            job_dir = factory_root / "jobs" / job_id
+            artifacts = {
+                name: (job_dir / name).read_bytes()
+                for name in ("events.jsonl", "job.json", "spec.md")
+            }
+            status = self._run_cli(factory_root, env, "job", "status", job_id)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertNotIn("workflow_version", json.loads(status.stdout))
+            for name, content in artifacts.items():
+                self.assertEqual((job_dir / name).read_bytes(), content)
+
+            events_path = job_dir / "events.jsonl"
+            events = [json.loads(line) for line in events_path.read_text(encoding="utf-8").splitlines()]
+            events[-1]["workflow_version"] = "legacy metadata"
+            events_path.write_text(
+                "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+            )
+            legacy_events = events_path.read_bytes()
+            status = self._run_cli(factory_root, env, "job", "status", job_id)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertEqual(events_path.read_bytes(), legacy_events)
 
     def test_prepare_spec_without_human_approval_preserves_job(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2006,6 +2221,7 @@ class JobCreateCliTests(unittest.TestCase):
                 "Repair widget",
             )
             job_id = json.loads(created.stdout)["job_id"]
+            self._make_legacy_job(factory_root, job_id)
             spec_path = Path(temp_dir) / "approved-spec.md"
             spec_path.write_bytes(b"# Approved specification\n")
             prepare_args = (
@@ -2353,6 +2569,7 @@ class JobCreateCliTests(unittest.TestCase):
                 "Repair widget",
             )
             job_id = json.loads(created.stdout)["job_id"]
+            self._make_legacy_job(factory_root, job_id)
             spec_path = Path(temp_dir) / "approved-spec.md"
             spec_path.write_bytes(b"# Approved spec\n")
             prepared = self._run_cli(
@@ -2454,6 +2671,7 @@ class JobCreateCliTests(unittest.TestCase):
                 "Repair widget",
             )
             job_id = json.loads(created.stdout)["job_id"]
+            self._make_legacy_job(factory_root, job_id)
 
             result = self._run_cli(
                 factory_root,
@@ -2558,8 +2776,8 @@ class JobCreateCliTests(unittest.TestCase):
                 check=True,
             )
             subprocess.run(
-                ["git", "push", "--quiet", "origin", "main"],
-                cwd=target_repo,
+                ["git", "--git-dir", str(remote_repo), "fetch", "--quiet",
+                 str(target_repo), "refs/heads/main:refs/heads/main"],
                 check=True,
             )
             expected_base_sha = subprocess.run(
@@ -2678,8 +2896,8 @@ class JobCreateCliTests(unittest.TestCase):
                 check=True,
             )
             subprocess.run(
-                ["git", "push", "--quiet", "origin", "main"],
-                cwd=target_repo,
+                ["git", "--git-dir", str(target_repo.parent / "remote.git"), "fetch", "--quiet",
+                 str(target_repo), "refs/heads/main:refs/heads/main"],
                 check=True,
             )
             subprocess.run(
