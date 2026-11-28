@@ -135,8 +135,10 @@ def _invalidated_approvals(events):
     return {item["approval_id"] for item in events if item["type"] == "EXCEPTION_INVALIDATED"}
 
 
-def _require_unchanged(factory_root, job_id, current, started):
-    _, _, adapter, _, environment, head = _prepare_attempt(factory_root, job_id, current)
+def _require_unchanged(factory_root, job_id, current, started, *, require_clean=True):
+    _, _, adapter, _, environment, head = _prepare_attempt(
+        factory_root, job_id, current, require_clean=require_clean
+    )
     if (
         head != started["candidate_sha"]
         or adapter.revision_id != started["adapter_revision_id"]
@@ -218,12 +220,14 @@ def approve_g0(factory_root, job_id, spec_path, scope_path):
         return {**result, "g0": details}
 
 
-def _current_g0(factory_root, job_id, current, events):
+def _current_g0(factory_root, job_id, current, events, *, require_clean=True):
     g0, valid = _g0_status(events)
     if g0 is None or not valid or current["job"]["state"] != "SPEC_APPROVED":
         raise FactoryError("G0 is missing or invalidated by a later baseline attempt")
     started, _, _ = _last_baseline(events)
-    _require_unchanged(factory_root, job_id, current, started)
+    _require_unchanged(
+        factory_root, job_id, current, started, require_clean=require_clean
+    )
     return g0
 
 

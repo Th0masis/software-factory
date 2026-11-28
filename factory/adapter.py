@@ -523,6 +523,10 @@ def run_approved_adapter(factory_root, project_path, arguments, cwd, revision_id
                     _close_process_tree(process)
                     process.kill()
                 exit_code = process.wait()
+            except (KeyboardInterrupt, SystemExit):
+                _terminate_process_tree(process)
+                process.wait()
+                raise
             finally:
                 _close_process_tree(process)
         stdout.seek(0)

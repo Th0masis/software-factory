@@ -1,5 +1,6 @@
 import getpass
 import json
+import os
 import re
 import subprocess
 import time
@@ -43,10 +44,12 @@ from .job import (
     ConfigurationError,
     FactoryConfig,
     FactoryError,
+    GateAttemptsExhausted,
     JobRecord,
     _job_location,
     _job_lock,
     _load_model,
+    _run_git,
     _read_event_log,
     _read_job_contents,
     _reject_json_constant,
@@ -71,7 +74,9 @@ PLAN_FIELDS = {
     "scope_sha256",
     "spec_sha256",
     "tests_sha256",
+    "setup_commit",
 }
+PLAN_START_FIELDS = (PLAN_FIELDS - {"setup_commit"}) | {"setup_parent_sha"}
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 FAILED = {"ASSERTION_FAILURE", "ERROR"}
 PASSING = {"PASS", "PASS_WITH_EXCEPTION"}
@@ -256,27 +261,87 @@ def approve_plan(factory_root, job_id, plan_path, init_script_path):
             raise FactoryError("a slice plan is already approved for this checkpoint")
         g0, g1, tests, scope = _inputs(job_dir, events)
         validate_plan(plan, g0["features"], tests, scope["allowed_paths"])
-
-        plan_id = str(uuid4())
-        root = _reject_job_paths(job_dir, "plan")
-        root.mkdir(exist_ok=True)
-        directory = root / plan_id
-        directory.mkdir()
         stored = _plan_bytes(plan)
-        _write_new(directory / "slice-plan.json", stored)
-        _write_new(directory / "init.py", script_content)
-        details = {
-            "checkpoint_id": checkpoint["checkpoint_id"],
-            "g1_seq": g1["seq"],
-            "g0_id": g0["g0_id"],
-            "plan_path": f"plan/{plan_id}/slice-plan.json",
-            "plan_sha256": _sha256(stored),
-            "init_script_path": f"plan/{plan_id}/init.py",
-            "init_script_sha256": _sha256(script_content),
-            "scope_sha256": g0["scope_sha256"],
-            "spec_sha256": g0["spec_sha256"],
-            "tests_sha256": g1["manifest_sha256"],
-        }
+
+        if current["last_event"]["type"] == "PLAN_APPROVAL_STARTED":
+            start = current["last_event"]
+            if (
+                _sha256(stored) != start["plan_sha256"]
+                or _sha256(script_content) != start["init_script_sha256"]
+            ):
+                raise ConfigurationError(
+                    "plan recovery inputs do not match the recorded approval intent"
+                )
+            details = {
+                key: start[key]
+                for key in PLAN_FIELDS - {"setup_commit"}
+            }
+            if start["setup_parent_sha"] != checkpoint["gate_base_sha"]:
+                raise ConfigurationError("plan setup parent no longer matches the checkpoint")
+        else:
+            if current["last_event"]["type"] not in {
+                "CHECKPOINT_COMPLETED",
+                "INITIALIZER_RUN_COMPLETED",
+                "JOB_RESUMED",
+            }:
+                raise ConfigurationError(
+                    "slice plan approval cannot start from the current journal event"
+                )
+            plan_id = str(uuid4())
+            root = _reject_job_paths(job_dir, "plan")
+            root.mkdir(exist_ok=True)
+            directory = root / plan_id
+            directory.mkdir()
+            _write_new(directory / "slice-plan.json", stored)
+            _write_new(directory / "init.py", script_content)
+            details = {
+                "checkpoint_id": checkpoint["checkpoint_id"],
+                "g1_seq": g1["seq"],
+                "g0_id": g0["g0_id"],
+                "plan_path": f"plan/{plan_id}/slice-plan.json",
+                "plan_sha256": _sha256(stored),
+                "init_script_path": f"plan/{plan_id}/init.py",
+                "init_script_sha256": _sha256(script_content),
+                "scope_sha256": g0["scope_sha256"],
+                "spec_sha256": g0["spec_sha256"],
+                "tests_sha256": g1["manifest_sha256"],
+            }
+            _, worktree = _worktree(factory_root, job)
+            if (
+                worktree.is_symlink()
+                or not worktree.is_dir()
+                or _git_head(worktree) != checkpoint["gate_base_sha"]
+                or _run_git(
+                    worktree,
+                    ["status", "--porcelain", "--untracked-files=all", "--ignored"],
+                    "check plan approval worktree",
+                )
+            ):
+                raise FactoryError(
+                    "plan approval requires a clean worktree at the verified checkpoint"
+                )
+            start_details = {
+                **details,
+                "setup_parent_sha": checkpoint["gate_base_sha"],
+            }
+            current = _append_event(
+                job_dir,
+                current,
+                job.model_copy(update={"updated_at": _timestamp()}),
+                "PLAN_APPROVAL_STARTED",
+                "Approved initializer setup commit started",
+                start_details,
+            )
+            start = current["last_event"]
+
+        _, worktree = _worktree(factory_root, job)
+        setup_commit = _commit_initializer_setup(
+            worktree,
+            start["setup_parent_sha"],
+            job_dir / start["init_script_path"],
+            script_content,
+        )
+        details["setup_commit"] = setup_commit
         updated = job.model_copy(update={"state": "BUILDING", "updated_at": _timestamp()})
         persisted = _append_event(
             job_dir, current, updated, "PLAN_APPROVED", "Slice plan approved", details
@@ -284,39 +349,110 @@ def approve_plan(factory_root, job_id, plan_path, init_script_path):
         return {**persisted, "plan": details}
 
 
+def _commit_initializer_setup(worktree, parent_sha, script_path, script_content):
+    target = worktree / ".factory" / "init.py"
+    if (
+        (worktree / ".factory").is_symlink()
+        or not (worktree / ".factory").is_dir()
+        or target.is_symlink()
+    ):
+        raise ConfigurationError("initializer setup target is missing or invalid")
+    head = _git_head(worktree)
+    if head == parent_sha:
+        status = _run_git(
+            worktree,
+            ["status", "--porcelain", "--untracked-files=all", "--ignored"],
+            "check initializer setup worktree",
+        )
+        if status:
+            lines = status.splitlines()
+            if (
+                len(lines) != 1
+                or lines[0][3:] != ".factory/init.py"
+                or not target.is_file()
+                or _sha256(target.read_bytes()) != _sha256(script_content)
+            ):
+                raise FactoryError("initializer setup recovery found unexpected worktree changes")
+        elif target.exists():
+            raise FactoryError("initializer setup target exists without a journaled change")
+        if not target.exists():
+            with target.open("xb") as stream:
+                stream.write(script_content)
+                stream.flush()
+                os.fsync(stream.fileno())
+        if _sha256(target.read_bytes()) != _sha256(script_content):
+            raise FactoryError("initializer setup target differs from the approved script")
+        _run_git(worktree, ["add", "--", ".factory/init.py"], "stage initializer setup")
+        _run_git(
+            worktree,
+            [
+                "commit",
+                "--only",
+                "-m",
+                "Add approved initializer setup",
+                "--",
+                ".factory/init.py",
+            ],
+            "commit initializer setup",
+        )
+        head = _git_head(worktree)
+    elif not target.is_file() or _sha256(target.read_bytes()) != _sha256(script_content):
+        raise FactoryError("initializer setup recovery cannot verify its target")
+
+    _verify_initializer_setup_commit(worktree, parent_sha, head, script_content)
+    if _run_git(
+        worktree,
+        ["status", "--porcelain", "--untracked-files=all", "--ignored"],
+        "verify clean initializer setup worktree",
+    ):
+        raise FactoryError("initializer setup commit did not leave a clean worktree")
+    return head
+
+
+def _verify_initializer_setup_commit(worktree, parent_sha, setup_commit, script_content):
+    parent_line = _run_git(
+        worktree,
+        ["rev-list", "--parents", "-n", "1", setup_commit],
+        "verify setup commit parent",
+    ).split()
+    changed = _run_git(
+        worktree,
+        ["diff-tree", "--no-commit-id", "--name-only", "-r", setup_commit],
+        "verify setup commit paths",
+    ).splitlines()
+    if (
+        parent_line != [setup_commit, parent_sha]
+        or changed != [".factory/init.py"]
+        or _run_git(
+            worktree,
+            ["rev-list", "--count", f"{parent_sha}..{setup_commit}"],
+            "verify setup commit count",
+        )
+        != "1"
+    ):
+        raise ConfigurationError(
+            "initializer setup commit does not contain only its approved script"
+        )
+    stored = subprocess.run(
+        ["git", "show", f"{setup_commit}:.factory/init.py"],
+        cwd=worktree,
+        capture_output=True,
+        check=False,
+    )
+    if stored.returncode or stored.stdout != script_content:
+        raise ConfigurationError(
+            "initializer setup commit content differs from the approved script"
+        )
+    if not _ancestor(worktree, setup_commit, _git_head(worktree)):
+        raise ConfigurationError("initializer setup commit is not on the job worktree")
+
+
 def _check(condition, job_id, what):
     if not condition:
         raise ConfigurationError(f"invalid {what} for job {job_id}")
 
 
-def validate_plan_event(job_dir, events, event, event_job, job, workflow_version):
-    job_id = job.job_id
-    done = [item for item in events if item["type"] == "CHECKPOINT_COMPLETED"]
-    approvals = [item for item in events if item["type"] == "G1_APPROVED"]
-    g0, valid = _g0_status(events)
-    _check(
-        workflow_version == 2
-        and job.state == "TESTS_RED_OK"
-        and job.worktree_status == "attached"
-        and set(event) == EVENT_KEYS | PLAN_FIELDS
-        and bool(done)
-        and bool(approvals)
-        and done[-1]["seq"] > approvals[-1]["seq"]
-        and g0 is not None
-        and valid
-        and g0["g0_id"] == approvals[-1]["g0_id"]
-        and not any(
-            item["type"] == "PLAN_APPROVED" and item["seq"] > done[-1]["seq"]
-            for item in events
-        )
-        and event_job
-        == job.model_copy(
-            update={"state": "BUILDING", "resume_state": None, "updated_at": event_job.updated_at}
-        ),
-        job_id,
-        "plan event",
-    )
-    g1 = approvals[-1]
+def _validate_plan_artifacts(job_dir, events, event, job_id, g0, g1):
     plan_path, script_path = event["plan_path"], event["init_script_path"]
     match = (
         re.fullmatch(r"plan/([0-9a-f-]{36})/slice-plan\.json", plan_path)
@@ -327,7 +463,6 @@ def validate_plan_event(job_dir, events, event, event_job, job, workflow_version
         match is not None
         and str(_uuid(match[1])) == match[1]
         and script_path == f"plan/{match[1]}/init.py"
-        and event["checkpoint_id"] == done[-1]["checkpoint_id"]
         and event["g1_seq"] == g1["seq"]
         and event["g0_id"] == g0["g0_id"]
         and event["scope_sha256"] == g0["scope_sha256"]
@@ -349,6 +484,276 @@ def validate_plan_event(job_dir, events, event, event_job, job, workflow_version
     _check(stored == _plan_bytes(plan), job_id, "plan encoding")
     _, _, tests, scope = _inputs(job_dir, events)
     validate_plan(plan, g0["features"], tests, scope["allowed_paths"])
+    return script
+
+
+def validate_plan_approval_started_event(
+    job_dir, events, event, event_job, job, workflow_version
+):
+    job_id = job.job_id
+    done = [item for item in events if item["type"] == "CHECKPOINT_COMPLETED"]
+    approvals = [item for item in events if item["type"] == "G1_APPROVED"]
+    g0, valid = _g0_status(events)
+    _check(
+        workflow_version == 2
+        and set(event) == EVENT_KEYS | PLAN_START_FIELDS
+        and job.state == "TESTS_RED_OK"
+        and job.worktree_status == "attached"
+        and bool(done)
+        and bool(approvals)
+        and done[-1]["seq"] > approvals[-1]["seq"]
+        and g0 is not None
+        and valid
+        and g0["g0_id"] == approvals[-1]["g0_id"]
+        and event["setup_parent_sha"] == done[-1]["gate_base_sha"]
+        and events[-1]["type"]
+        in {"CHECKPOINT_COMPLETED", "INITIALIZER_RUN_COMPLETED", "JOB_RESUMED"}
+        and not any(
+            item["type"] in {"PLAN_APPROVAL_STARTED", "PLAN_APPROVED"}
+            and item["seq"] > done[-1]["seq"]
+            for item in events
+        )
+        and event_job
+        == job.model_copy(update={"updated_at": event_job.updated_at}),
+        job_id,
+        "plan approval intent",
+    )
+    _check(
+        event["checkpoint_id"] == done[-1]["checkpoint_id"],
+        job_id,
+        "plan checkpoint binding",
+    )
+    _validate_plan_artifacts(job_dir, events, event, job_id, g0, approvals[-1])
+
+
+def validate_plan_event(job_dir, events, event, event_job, job, workflow_version):
+    job_id = job.job_id
+    done = [item for item in events if item["type"] == "CHECKPOINT_COMPLETED"]
+    approvals = [item for item in events if item["type"] == "G1_APPROVED"]
+    g0, valid = _g0_status(events)
+    _check(
+        workflow_version == 2
+        and job.state == "TESTS_RED_OK"
+        and job.worktree_status == "attached"
+        and set(event) == EVENT_KEYS | PLAN_FIELDS
+        and bool(done)
+        and bool(approvals)
+        and done[-1]["seq"] > approvals[-1]["seq"]
+        and g0 is not None
+        and valid
+        and g0["g0_id"] == approvals[-1]["g0_id"]
+        and events[-1]["type"] == "PLAN_APPROVAL_STARTED"
+        and not any(
+            item["type"] == "PLAN_APPROVED" and item["seq"] > done[-1]["seq"]
+            for item in events
+        )
+        and event_job
+        == job.model_copy(
+            update={"state": "BUILDING", "resume_state": None, "updated_at": event_job.updated_at}
+        ),
+        job_id,
+        "plan event",
+    )
+    start = events[-1]
+    g1 = approvals[-1]
+    _check(
+        set(start) == EVENT_KEYS | PLAN_START_FIELDS
+        and all(
+            event[key] == start[key]
+            for key in PLAN_FIELDS - {"setup_commit"}
+        )
+        and start["setup_parent_sha"] == done[-1]["gate_base_sha"]
+        and event["checkpoint_id"] == done[-1]["checkpoint_id"]
+        and isinstance(event["setup_commit"], str)
+        and COMMIT_SHA.fullmatch(event["setup_commit"]) is not None
+        and event["setup_commit"] != start["setup_parent_sha"],
+        job_id,
+        "plan approval completion",
+    )
+    script = _validate_plan_artifacts(job_dir, events, event, job_id, g0, g1)
+    worktree = Path(job.worktree_path)
+    if worktree.is_symlink() or not worktree.is_dir():
+        raise ConfigurationError("plan setup worktree is missing or invalid")
+    _verify_initializer_setup_commit(
+        worktree, start["setup_parent_sha"], event["setup_commit"], script
+    )
+
+
+BUILDER_START_FIELDS = {
+    "run_id",
+    "feature_id",
+    "slice_id",
+    "profile",
+    "head_before",
+    "plan_seq",
+    "plan_sha256",
+    "init_script_sha256",
+    "task_path",
+    "task_sha256",
+}
+BUILDER_RESULT_FIELDS = {
+    "run_id",
+    "feature_id",
+    "slice_id",
+    "outcome",
+    "run_dir",
+    "session_id",
+    "task_sha256",
+    "recovered",
+}
+
+
+def validate_builder_event(job_dir, events, event, event_job, job, workflow_version):
+    job_id = job.job_id
+    started = event["type"] == "BUILDER_ATTEMPT_STARTED"
+    expected_fields = (
+        BUILDER_START_FIELDS
+        if started
+        else BUILDER_RESULT_FIELDS
+        | (
+            {"commit_sha", "test_ids", "handoff"}
+            if event.get("outcome") == "OK"
+            else {"failure_stage", "failure_reason"}
+        )
+    )
+    _check(
+        workflow_version == 2
+        and event["type"]
+        in {"BUILDER_ATTEMPT_STARTED", "BUILDER_ATTEMPT_COMPLETED"}
+        and set(event) == EVENT_KEYS | expected_fields
+        and event_job
+        == job.model_copy(update={"updated_at": event_job.updated_at}),
+        job_id,
+        "Builder event",
+    )
+    plans = [item for item in events if item["type"] == "PLAN_APPROVED"]
+    done = [item for item in events if item["type"] == "CHECKPOINT_COMPLETED"]
+    _check(
+        bool(plans) and bool(done) and plans[-1]["seq"] > done[-1]["seq"],
+        job_id,
+        "Builder plan",
+    )
+    plan_event = plans[-1]
+    plan_content = _read_regular(job_dir / plan_event["plan_path"], ConfigurationError)
+    _check(_sha256(plan_content) == plan_event["plan_sha256"], job_id, "Builder plan hash")
+    plan = _load_json(plan_content, "approved slice plan")
+    ordered = [
+        (feature, item)
+        for feature in plan["features"]
+        for item in feature["slices"]
+    ]
+    passed = _passed_slices(events, plan_event["seq"])
+    _check(len(passed) < len(ordered), job_id, "Builder slice position")
+    feature, item = ordered[len(passed)]
+    plan_item_ok = (
+        event.get("feature_id") == feature["id"]
+        and event.get("slice_id") == item["id"]
+    )
+
+    if started:
+        unfinished = any(
+            prior["type"] == "BUILDER_ATTEMPT_STARTED"
+            and not any(
+                later["type"] == "BUILDER_ATTEMPT_COMPLETED"
+                and later.get("run_id") == prior.get("run_id")
+                for later in events[index + 1 :]
+            )
+            for index, prior in enumerate(events)
+        )
+        script = _read_regular(
+            job_dir / plan_event["init_script_path"], ConfigurationError
+        )
+        task_path = event.get("task_path")
+        task_hash = event.get("task_sha256")
+        _check(
+            job.state == "BUILDING"
+            and events[-1]["type"]
+            in {
+                "PLAN_APPROVED",
+                "SLICE_GATE_RECORDED",
+                "BUILDER_ATTEMPT_COMPLETED",
+                "JOB_RESUMED",
+            }
+            and not unfinished
+            and plan_item_ok
+            and event.get("plan_seq") == plan_event["seq"]
+            and event.get("plan_sha256") == plan_event["plan_sha256"]
+            and event.get("init_script_sha256") == _sha256(script)
+            and isinstance(event.get("run_id"), str)
+            and str(_uuid(event["run_id"])) == event["run_id"]
+            and isinstance(event.get("profile"), str)
+            and bool(event["profile"].strip())
+            and isinstance(event.get("head_before"), str)
+            and COMMIT_SHA.fullmatch(event["head_before"]) is not None
+            and task_path == f"slice-runs/{event['run_id']}/task.md"
+            and isinstance(task_hash, str)
+            and SHA256.fullmatch(task_hash) is not None,
+            job_id,
+            "Builder start",
+        )
+        task = _read_regular(job_dir / task_path, ConfigurationError)
+        _check(_sha256(task) == task_hash, job_id, "Builder task snapshot")
+        return
+
+    start = events[-1]
+    _check(
+        start["type"] == "BUILDER_ATTEMPT_STARTED"
+        and job.state == "BUILDING"
+        and event_job
+        == job.model_copy(update={"updated_at": event_job.updated_at})
+        and event.get("run_id") == start.get("run_id")
+        and plan_item_ok
+        and event.get("task_sha256") == start.get("task_sha256")
+        and type(event.get("recovered")) is bool
+        and event.get("outcome") in {"OK", "BUDGET", "TIMEOUT", "ERROR"},
+        job_id,
+        "Builder completion",
+    )
+    run_dir = event.get("run_dir")
+    session_id = event.get("session_id")
+    _check(
+        (
+            run_dir is None
+            or (
+                isinstance(run_dir, str)
+                and re.fullmatch(r"runs/[1-9][0-9]*", run_dir) is not None
+                and not (job_dir / run_dir).is_symlink()
+                and (job_dir / run_dir).is_dir()
+            )
+        )
+        and (
+            session_id is None
+            or (isinstance(session_id, str) and bool(session_id.strip()))
+        ),
+        job_id,
+        "Builder diagnostic metadata",
+    )
+    if event["outcome"] == "OK":
+        _check(
+            isinstance(event.get("commit_sha"), str)
+            and COMMIT_SHA.fullmatch(event["commit_sha"]) is not None
+            and event.get("test_ids") == item["test_ids"]
+            and isinstance(event.get("handoff"), str)
+            and bool(event["handoff"].strip())
+            and (
+                event["recovered"]
+                and run_dir is None
+                and session_id is None
+                or not event["recovered"]
+                and run_dir is not None
+            ),
+            job_id,
+            "successful Builder metadata",
+        )
+    else:
+        _check(
+            not event["recovered"]
+            and event.get("failure_stage") in {"initializer_script", "runner"}
+            and isinstance(event.get("failure_reason"), str)
+            and bool(event["failure_reason"].strip()),
+            job_id,
+            "failed Builder metadata",
+        )
 
 
 def is_workflow_2(factory_root, job_id):
@@ -603,7 +1008,7 @@ def _check_record_target(job, events, plan_event, ordered, worktree, base_sha, m
             raise ConfigurationError("a recorded final Gate requires every slice to have passed")
         if not _ancestor(worktree, passed[-1]["head_sha"], head):
             raise ConfigurationError("the final head must contain the last passed slice")
-        _check_attempts(events, plan_event, "feature_validation", None)
+        require_gate_attempt_available(events, plan_event, "feature_validation", None)
         return len(passed)
     if job.state != "BUILDING" or len(passed) >= len(ordered):
         raise ConfigurationError("a recorded slice Gate requires an unfinished BUILDING job")
@@ -615,17 +1020,35 @@ def _check_record_target(job, events, plan_event, ordered, worktree, base_sha, m
         raise ConfigurationError(f"a recorded slice Gate must use {expected_base} as its base")
     if head == base_sha or not _ancestor(worktree, base_sha, head):
         raise ConfigurationError("a recorded slice Gate needs a slice commit on top of its base")
-    _check_attempts(events, plan_event, "slice", slice_id)
+    require_gate_attempt_available(events, plan_event, "slice", slice_id)
     return len(passed)
 
 
 def _check_attempts(events, plan_event, gate_type, slice_id):
     started, _ = _batch(events, plan_event["seq"], gate_type, slice_id)
     if len(started) >= MAX_ATTEMPTS:
-        raise ConfigurationError(
+        raise GateAttemptsExhausted(
             f"{MAX_ATTEMPTS} Gate attempts are exhausted for this stage; "
             "a recorded `factory job gate-review approve` is required before another attempt"
         )
+
+
+def _has_unresolved_attempt(events, plan_seq, gate_type, slice_id):
+    started, _ = _batch(events, plan_seq, gate_type, slice_id)
+    recorded = {
+        event["attempt_id"]
+        for event in events
+        if event["type"] in RECORD_TYPES
+    }
+    return any(event["attempt_id"] not in recorded for event in started)
+
+
+def require_gate_attempt_available(events, plan_event, gate_type, slice_id):
+    if _has_unresolved_attempt(events, plan_event["seq"], gate_type, slice_id):
+        raise FactoryError(
+            "a prior Gate attempt has no recorded result; automatic retry is not safe"
+        )
+    _check_attempts(events, plan_event, gate_type, slice_id)
 
 
 def approve_gate_review(factory_root, job_id, stage, slice_id, reason, approved):
@@ -670,6 +1093,10 @@ def approve_gate_review(factory_root, job_id, stage, slice_id, reason, approved)
         if not state_ok:
             raise ConfigurationError("the job is not waiting on the requested gate stage")
         started, batch = _batch(events, plan_event["seq"], gate_type, slice_id)
+        if _has_unresolved_attempt(events, plan_event["seq"], gate_type, slice_id):
+            raise FactoryError(
+                "a prior Gate attempt has no recorded result; review cannot be approved safely"
+            )
         if len(started) < MAX_ATTEMPTS:
             raise ConfigurationError("the attempt batch for this stage is not exhausted")
         updated = job.model_copy(update={"updated_at": _timestamp()})
@@ -751,7 +1178,7 @@ def _stage_state(job_dir, events, job, gate_type, slice_id):
     passed = _passed_slices(events, plan_event["seq"])
     if gate_type == "feature_validation":
         ok = job.state == "GATE" and slice_id is None and len(passed) == len(ordered)
-        base = checkpoint["gate_base_sha"]
+        base = plan_event["setup_commit"]
     else:
         ok = (
             gate_type == "slice"
@@ -759,7 +1186,7 @@ def _stage_state(job_dir, events, job, gate_type, slice_id):
             and len(passed) < len(ordered)
             and slice_id == ordered[len(passed)]
         )
-        base = passed[-1]["head_sha"] if passed else checkpoint["gate_base_sha"]
+        base = passed[-1]["head_sha"] if passed else plan_event["setup_commit"]
     return (plan_event, base) if ok else None
 
 
@@ -782,6 +1209,9 @@ def validate_gate_attempt_event(job_dir, events, event, event_job, job, workflow
             and event["reason"].strip() != ""
             and isinstance(event["actor"], str)
             and event["actor"].strip() != ""
+            and not _has_unresolved_attempt(
+                events, stage[0]["seq"], event["gate_type"], event["slice_id"]
+            )
             and len(started) == MAX_ATTEMPTS
             and event["attempt_ids"] == [item["attempt_id"] for item in started]
             and event["batch"] == batch,
@@ -798,6 +1228,9 @@ def validate_gate_attempt_event(job_dir, events, event, event_job, job, workflow
             for item in events
         )
         and event["comparison_base_sha"] == stage[1]
+        and not _has_unresolved_attempt(
+            events, stage[0]["seq"], event["gate_type"], event["slice_id"]
+        )
         and len(started) < MAX_ATTEMPTS,
         job_id,
         "gate attempt",
@@ -830,12 +1263,12 @@ def validate_gate_record_event(job_dir, events, event, event_job, job, workflow_
         position_ok = (
             len(passed) == len(ordered)
             and event["slice_id"] is None
-            and event["comparison_base_sha"] == checkpoint["gate_base_sha"]
+            and event["comparison_base_sha"] == plan_event["setup_commit"]
             and event["gate_type"] == "feature_validation"
         )
     else:
         state = "GATE" if passing and len(passed) + 1 == len(ordered) else "BUILDING"
-        expected_base = passed[-1]["head_sha"] if passed else checkpoint["gate_base_sha"]
+        expected_base = passed[-1]["head_sha"] if passed else plan_event["setup_commit"]
         position_ok = (
             len(passed) < len(ordered)
             and event["slice_id"] == ordered[len(passed)]
@@ -852,7 +1285,7 @@ def validate_gate_record_event(job_dir, events, event, event_job, job, workflow_
         and not any(
             item["type"] in RECORD_TYPES and item["attempt_id"] == attempt for item in events
         )
-        and event["gate_base_sha"] == checkpoint["gate_base_sha"]
+        and event["gate_base_sha"] == plan_event["setup_commit"]
         and isinstance(event["head_sha"], str)
         and COMMIT_SHA.fullmatch(event["head_sha"]) is not None
         and event["report_path"] == f"gate/{attempt}/gate-report.json"
@@ -1031,12 +1464,12 @@ def _gate(factory_root, job_dir, job_id, base_sha, mode, slice_id, record=False)
     plan = _load_json(plan_content, "slice plan")
     project_root, worktree = _worktree(factory_root, job)
     _validate_base_sha(worktree, base_sha)
-    gate_base = checkpoint["gate_base_sha"]
+    gate_base = plan_event["setup_commit"]
 
     ordered = [(feature, item) for feature in plan["features"] for item in feature["slices"]]
     if mode == "full":
         if base_sha != gate_base:
-            raise ConfigurationError("a full Gate must use the test checkpoint as its base")
+            raise ConfigurationError("a full Gate must use the approved initializer setup as its base")
         feature_ids = [item["id"] for item in g0["features"]]
         selected = excluded = []
     else:

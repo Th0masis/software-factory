@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 
@@ -78,6 +79,36 @@ class GateAttemptLimitTests(unittest.TestCase):
         self.assertEqual(self._slice("s1", record=True, old=PASSING_OLD).returncode, 0)
         self.assertEqual(len(self._starts()), 3)
 
+    def test_public_diagnostic_gate_does_not_change_v2_workflow_state(self):
+        self._planned()
+        self._commit(FILES["s1"])
+        marker = self.marker.with_name(self.marker.name + ".slice")
+        marker.write_text(
+            json.dumps({"tests": [PASSING_OLD, *qualified.PASSING["s1"]]}),
+            encoding="utf-8",
+        )
+        self.marker.unlink(missing_ok=True)
+        event_log = (self.job_dir / "events.jsonl").read_bytes()
+        snapshot = (self.job_dir / "job.json").read_bytes()
+
+        result = self._cli(
+            "job",
+            "gate",
+            self.job_id,
+            "--base",
+            self.checkpoint,
+            "--mode",
+            "fast",
+            "--slice",
+            "s1",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["verdict"], "PASS")
+        self.assertEqual((self.job_dir / "events.jsonl").read_bytes(), event_log)
+        self.assertEqual((self.job_dir / "job.json").read_bytes(), snapshot)
+        self.assertEqual(self._starts(), [])
+
     def test_slice_and_final_batches_are_counted_separately(self):
         self._planned()
         base = self.checkpoint
@@ -106,7 +137,6 @@ class GateAttemptLimitTests(unittest.TestCase):
                 self._fail()
         self.assertEqual(len(self._starts()), 2)
         self.assertEqual(len(self._starts("SLICE_GATE_RECORDED")), 1)
-        self.assertEqual(self._fail().returncode, 1)
         self._assert_blocked(lambda: self._fail())
 
     def test_review_is_refused_until_the_batch_is_exhausted_and_needs_its_inputs(self):
@@ -205,6 +235,38 @@ class GateAttemptLimitTests(unittest.TestCase):
                 self._rewrite_events(tamper)
                 self.assertEqual(self._status_code(), 2, name)
                 (self.job_dir / "events.jsonl").write_bytes(original)
+
+    def test_legacy_journal_inspection_is_read_only_and_unverified(self):
+        self._planned()
+        self._commit(FILES["s1"])
+        self.assertEqual(
+            self._slice("s1", record=True, old=PASSING_OLD).returncode, 0
+        )
+
+        def remove_starts(events):
+            events[:] = [event for event in events if event["type"] != "GATE_ATTEMPT_STARTED"]
+            for sequence, event in enumerate(events, start=1):
+                event["seq"] = sequence
+
+        self._rewrite_events(remove_starts)
+        paths = ("job.json", "features.json", "progress.md", "events.jsonl")
+        before = {
+            name: (self.job_dir / name).read_bytes() if (self.job_dir / name).exists() else None
+            for name in paths
+        }
+
+        result = self._cli("job", "journal", "inspect", self.job_id)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = json.loads(result.stdout)
+        self.assertEqual(output["status"], "legacy/unverified")
+        self.assertTrue(any(event["type"] == "SLICE_GATE_RECORDED" for event in output["events"]))
+        self.assertEqual(self._status_code(), 2)
+        after = {
+            name: (self.job_dir / name).read_bytes() if (self.job_dir / name).exists() else None
+            for name in paths
+        }
+        self.assertEqual(after, before)
 
 
 if __name__ == "__main__":

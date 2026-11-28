@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from decimal import Decimal
 from pathlib import Path
@@ -520,6 +521,62 @@ class RunnerCommandTests(unittest.TestCase):
         self.assertTrue(result.paths["stdout"].is_file())
         self.assertTrue(result.paths["usage"].is_file())
         self.assertTrue(result.paths["session"].is_file())
+
+    def test_posix_processes_use_a_killable_process_group(self):
+        process = object()
+        with patch("factory.runner.os.name", "posix"):
+            with patch("factory.runner.subprocess.Popen", return_value=process) as popen:
+                self.assertIs(
+                    runner_module._spawn_process(
+                        ["fake-adapter"],
+                        cwd=".",
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        shell=False,
+                    ),
+                    process,
+                )
+            popen.assert_called_once()
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+            with patch("factory.runner.os.killpg", create=True) as killpg:
+                with patch("factory.runner.signal.SIGKILL", 9, create=True):
+                    runner_module._terminate_process_tree(type("Process", (), {"pid": 42})())
+            killpg.assert_called_once_with(42, 9)
+
+    def test_run_agent_terminates_process_tree_when_interrupted(self):
+        run_dir = Path(self.temp_dir.name) / "interrupted-run"
+        run_dir.mkdir()
+
+        class InterruptedProcess:
+            def __init__(self):
+                self.wait_count = 0
+                self.terminated = False
+
+            def wait(self, timeout=None):
+                self.wait_count += 1
+                if self.wait_count == 1:
+                    raise KeyboardInterrupt
+                return -9
+
+        process = InterruptedProcess()
+
+        with patch(
+            "factory.runner.preflight",
+            return_value=types.SimpleNamespace(ok=True, model=None, error=None),
+        ), patch(
+            "factory.runner._prepare_command",
+            return_value=(["fake-runner"], run_dir, 10, self.cwd),
+        ), patch("factory.runner._spawn_process", return_value=process), patch(
+            "factory.runner._terminate_process_tree",
+            side_effect=lambda child: setattr(child, "terminated", True),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                run_agent("builder", self.profile, self.task_file, self.cwd, "interrupted")
+
+        self.assertTrue(process.terminated)
+        self.assertEqual(process.wait_count, 2)
 
     @unittest.skipUnless(os.name == "nt", "Windows process-tree verification")
     def test_run_agent_timeout_terminates_child_process(self):

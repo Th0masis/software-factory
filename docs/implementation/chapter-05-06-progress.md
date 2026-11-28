@@ -2,18 +2,25 @@
 
 - **Contract:** [Approved baseline, Test Author, and feature validation contract](./chapter-05-06-test-author-validation.md).
 - **Branch:** `feat/baseline-feature-validation`.
-- **Scope:** Slices 1-10 only; the remaining workflow is not implemented.
+- **Current status:** The v2 path now includes initializer proposals, approved-plan replay,
+  per-slice Builder execution, recorded slice/final Gates, Gate-review batches, and final `REVIEW`.
+  The entries below are historical implementation notes; where they conflict with this status,
+  this section is current.
+- **Remaining:** observed-attempt exception binding, test retirement, slice-path enforcement, and
+  safe finalization of interrupted Gate starts. An unresolved Gate start remains fail-closed.
 
 ## Slice 10 - Attempt limit and gate review
 
-- Decisions (accepted because user unavailable): (1) Counting needs a durable "started" fact, so a
+- Historical decision: (1) Counting needs a durable "started" fact, so a
   new v2 event `GATE_ATTEMPT_STARTED` (attempt_id, gate_type, slice_id, plan_seq,
-  comparison_base_sha; state-neutral) is appended under the job lock by `--record` after the
-  preflight and environment checks and before the attempt directory/adapter exist. Only recorded
-  attempts count; diagnostic Gates (no `--record`) never do. An interrupted attempt has a start
-  but no `*_GATE_RECORDED` and still consumes a slot; a refused preflight consumes nothing.
+  comparison_base_sha; state-neutral) is appended under the job lock by the orchestrator after stage
+  and environment validation, but before dirty-worktree, scope and approved-test checks. Only recorded
+  attempts count; diagnostic Gates never do. An interrupted attempt has a start
+  but no `*_GATE_RECORDED` and still consumes a slot. A dirty-worktree preflight
+  currently runs after the start event and therefore also consumes a slot.
   (2) The `GATE_REVIEW_APPROVED` name is free (grep: no M1 use), so the contract name is used.
-  (3) Review/limit refusals are `ConfigurationError` (exit 2), like other recorded-Gate refusals.
+  (3) A valid `job run` blocked by an exhausted batch returns exit 3 before Builder or Gate
+  execution; other invalid requests retain their normal error codes.
 - Batches: per stage (slice id, or final) and plan, the open batch = `GATE_ATTEMPT_STARTED` events
   after the stage's last `GATE_REVIEW_APPROVED`; 3 starts block the next recorded attempt before
   anything runs. A passing record moves the job on, so the stage never reaches the limit.
@@ -29,14 +36,19 @@
   base, batch < 3; review = exhausted batch with exactly the three attempt ids, correct batch
   index, reason/actor present; a `*_GATE_RECORDED` must now follow its own `GATE_ATTEMPT_STARTED`
   immediately and match its stage/base. Slice-9 journals without start events are no longer
-  valid (no such journals exist outside tests).
+  valid. Whether such journals exist outside tests has not been verified.
+
+- Full regression: 278 tests, one failure in the recorded progression test.
+  Its assertion was updated; only the affected test file was rerun afterward.
 - Tests: `tests/test_gate_attempts.py` (9: block on the 4th with no adapter run; diagnostics and a
   pass do not consume; separate slice/slice/final counters; interrupted start consumes; review
   refusals; one new batch and no execution; final review to REVIEW; resume bypass; replay
   tamper). RED: 8 of 9 failed before implementation; GREEN: 9/9.
-- Not done: `--observed-attempt`, test retirement, observed-PASS invalidation, initializer/setup
-  commit, slice-path enforcement, interrupted-attempt report finalization (a started attempt
-  without a record is only counted, never finalized or replayed).
+- At this historical checkpoint, initializer execution and Builder orchestration were still absent.
+  V2 now commits the approved initializer as a separate setup commit after the verified checkpoint,
+  verifies that script during Builder execution and recovery, and orchestrates Builder, recorded
+  slice Gates, and the final Gate from `job run`. A Gate start without a result still cannot be
+  safely finalized or replayed and remains fail-closed.
 
 
 ## Slice 9 - Qualified progression (PASS_WITH_EXCEPTION, Gate events, state advance)
@@ -73,10 +85,10 @@
   PWE and failing AC/missing test; recorded flow s1->s2->s3->final BUILDING->GATE->REVIEW; FAIL and
   repeat refusal; out-of-order/wrong base refusals without running the adapter; 10 replay tamper
   cases). RED: 6 of 7 failed before implementation; GREEN: 7/7.
-- Not done: attempt limit (slice 10), `gate-review`, observed-PASS invalidation of exceptions after
-  G0, test retirement, initializer execution/setup commit, slice-path enforcement vs changed files.
-  M1 `run`/`initializer` are not guarded in v2. Limits: post-run check is not an OS sandbox; actor =
-  local user; v2 `job transition` can write an event that replay rejects (pre-existing).
+- At this historical checkpoint, attempt limits, initializer execution and v2 Builder orchestration
+  were still absent. The M1 `run`/initializer path has since been kept separate from v2 dispatch.
+  Remaining limits include slice-path enforcement, post-run checks not being an OS sandbox, local
+  actor identity, and the pre-existing v2 `job transition` replay issue.
 
 ## Slice 8 - Slice plan and v2 Gate (slice and final)
 
@@ -126,9 +138,10 @@
   missing/skipped/failed AC tests, scope. The fake adapter now reads `<marker>.slice|full`
   scenarios and counts NOT_EXECUTED as non-failing; one slice-7 test was renamed.
 - **Verification:** RED = `ModuleNotFoundError: factory.gate2` (1 import error). GREEN: targeted
-  28 tests OK; full `discover -s tests`: 262 tests, 2 skips, 2742 s, 2 errors, both transient
-  Windows `PermissionError [WinError 5]` on `os.rename` in `approve_project_checks` (staging
-  dir, OneDrive/AV lock in temp). Re-run of `test_test_author.py` (41 tests) OK; compileall and
+  28 tests OK; full `discover -s tests`: 262 tests, 2 skips, 2742 s, 2 errors.
+  One was a Windows `PermissionError [WinError 5]` on `os.rename` in
+  `approve_project_checks`; the second error was not captured.
+  Re-run of `test_test_author.py` (41 tests) OK; compileall and
   `diff --check` passed. [Likely] flaky environment, not a regression; the second error's name was
   not captured (only the tail was read).
 - **Limits:** passed slices are not tracked (excluded = all later slices, regression = all earlier
@@ -182,8 +195,9 @@
   extra commit, wrong parent/paths) is an error needing human repair.
   `red.require_verified_checkpoint` re-verifies a completed checkpoint (commit, ancestor of HEAD).
 - M1 / `tests.json`: for workflow 2 no `tests.json` is created (the G1 manifest is the source of
-  truth). `initialize_job` and `register_slice_plan` in `TESTS_RED_OK` require a verified checkpoint
-  and then fail with "workflow 2 ... is not implemented yet" (slice 8+). M1 is unchanged.
+  truth). V2 `initialize_job` now reads the G1 manifest and emits a reviewable proposal after
+  checkpoint verification; `prepare --stage plan` still explicitly approves the plan and script.
+  M1 behavior remains unchanged.
 - Tests: `tests/test_red_checkpoint.py` (11 tests): happy path with exact commit, 12 non-red
   scenarios with retry, adapter mutating the worktree/HEAD, changed candidate, adapter revision
   mismatch, crash before/after the commit, recovery refusals, initializer/plan guards, replay

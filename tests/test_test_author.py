@@ -330,6 +330,16 @@ class TestAuthorTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self._types()[-1], "G0_APPROVED")
 
+    def test_higher_level_commit_deny_satisfies_effective_policy(self):
+        self.config["profiles"]["test-author"]["deny_tools"] = []
+        self.config["runner"]["deny_tools"].append("shell(git commit)")
+        self._write_config()
+
+        result = self._g0_with_author()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.calls), 1)
+
     def test_existing_task_file_blocks_the_session_and_stays_untouched(self):
         del self.config["test_author_profile"]
         self._write_config()
@@ -400,6 +410,71 @@ class TestAuthorTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in started[1]["discarded"]], ["tests/test_partial.py"])
         self.assertFalse((self.worktree / "tests" / "test_partial.py").exists())
         self.assertEqual(self._completed()["outcome"], "OK")
+
+    def test_restart_revalidates_head_and_environment_before_discard(self):
+        self._g0_with_author(self._agent(outcome="ERROR", error="interrupted"))
+        listed = self._discard_list("tests/test_profile.py", "tests/test_delete.py")
+        (self.worktree / "README.md").write_bytes(b"changed after G0\n")
+        self._git(self.worktree, "add", "README.md")
+        self._git(self.worktree, "commit", "--quiet", "-m", "move head after G0")
+
+        result = self._restart(listed)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HEAD, adapter or environment changed", result.stderr)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue((self.worktree / "tests/test_profile.py").is_file())
+
+        self._git(self.worktree, "reset", "--quiet", "--hard", self.branch_sha)
+        self._use_adapter(note="changed after G0")
+        result = self._restart(listed)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HEAD, adapter or environment changed", result.stderr)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_restart_treats_absent_manifest_file_as_already_discarded(self):
+        self._g0_with_author(self._agent(outcome="ERROR", error="interrupted"))
+        listed = self._discard_list("tests/test_profile.py", "tests/test_delete.py")
+        profile_path = self.worktree / "tests/test_profile.py"
+        profile_path.unlink()
+        observed = []
+
+        def verify_absence(cwd):
+            observed.append(not profile_path.exists())
+            return self._result("ERROR", error="stop after checking the absent path")
+
+        self.agent_impl = verify_absence
+
+        result = self._restart(listed)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(observed, [True])
+        self.assertFalse(profile_path.exists())
+        self.assertEqual(len(self.calls), 2)
+
+    def test_failed_new_baseline_attempt_invalidates_existing_g0(self):
+        self._g0_with_author(self._agent(files={}))
+        self._use_adapter(exit_code=3)
+
+        result = self._cli("job", "baseline", "run", self.job_id)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self._types()[-2:], ["BASELINE_STARTED", "BASELINE_COMPLETED"])
+        self.assertEqual(self._restart([]).returncode, 1)
+        self.assertEqual(self._types().count("TEST_AUTHOR_STARTED"), 1)
+
+    def test_interrupted_new_baseline_attempt_invalidates_existing_g0(self):
+        self._g0_with_author(self._agent(files={}))
+
+        with patch("factory.baseline.run_approved_adapter", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                from factory.baseline import run_baseline
+
+                run_baseline(self.factory_root, self.job_id)
+
+        self.assertEqual(self._types()[-1], "BASELINE_STARTED")
+        self.assertEqual(self._restart([]).returncode, 1)
+        self.assertEqual(self._types().count("TEST_AUTHOR_STARTED"), 1)
 
     def test_restart_discards_only_the_reviewed_new_files(self):
         self._g0_with_author(self._agent(outcome="ERROR", error="agent crashed"))

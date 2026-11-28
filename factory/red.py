@@ -52,13 +52,25 @@ from .job import (
 
 RED_FIELDS = {
     "attempt_id",
+    "started_seq",
     "g1_seq",
     "base_sha",
     "request_path",
     "request_sha256",
+    "environment_sha256",
     "report_path",
     "report_sha256",
     "outcome",
+}
+RED_STARTED_FIELDS = {
+    "attempt_id",
+    "g1_seq",
+    "base_sha",
+    "request_path",
+    "request_sha256",
+    "manifest_sha256",
+    "environment_path",
+    "environment_sha256",
 }
 STARTED_FIELDS = {
     "checkpoint_id",
@@ -98,7 +110,12 @@ REPORT_KEYS = {
     "adapter",
     "outcome",
 }
-EVENT_TYPES = {"RED_COMPLETED", "CHECKPOINT_STARTED", "CHECKPOINT_COMPLETED"}
+EVENT_TYPES = {
+    "RED_STARTED",
+    "RED_COMPLETED",
+    "CHECKPOINT_STARTED",
+    "CHECKPOINT_COMPLETED",
+}
 
 
 def _append_event(job_dir, current, updated, kind, reason, details):
@@ -267,6 +284,25 @@ def _red(factory_root, job_dir, current, job, g0, g1, ids, context):
     _write_new(directory / "environment.json", _canonical(environment))
     started_at = _timestamp()
     clock = time.monotonic()
+    updated = job.model_copy(update={"updated_at": started_at})
+    persisted = _append_event(
+        job_dir,
+        current,
+        updated,
+        "RED_STARTED",
+        "Baseline-red run started",
+        {
+            "attempt_id": attempt_id,
+            "g1_seq": g1["seq"],
+            "base_sha": base,
+            "request_path": f"red/{attempt_id}/request.json",
+            "request_sha256": request["request_sha256"],
+            "manifest_sha256": g1["manifest_sha256"],
+            "environment_path": f"red/{attempt_id}/environment.json",
+            "environment_sha256": environment_sha256,
+        },
+    )
+    current, job, red_started = {**current, **persisted}, updated, persisted["last_event"]
 
     diagnostics = []
     run = None
@@ -376,10 +412,12 @@ def _red(factory_root, job_dir, current, job, g0, g1, ids, context):
     )
     details = {
         "attempt_id": attempt_id,
+        "started_seq": red_started["seq"],
         "g1_seq": g1["seq"],
         "base_sha": base,
         "request_path": f"red/{attempt_id}/request.json",
         "request_sha256": request["request_sha256"],
+        "environment_sha256": environment_sha256,
         "report_path": f"red/{attempt_id}/red-report.json",
         "report_sha256": _sha256(report_bytes),
         "outcome": outcome,
@@ -526,6 +564,23 @@ def _progress(factory_root, job_id, job_dir, supplied, fresh, result):
     factory_root = Path(factory_root).resolve()
 
     if job.state == "TESTS_WRITTEN":
+        started = [
+            item
+            for item in later
+            if item["type"] == "RED_STARTED"
+        ]
+        completed_ids = {
+            item["attempt_id"]
+            for item in later
+            if item["type"] == "RED_COMPLETED"
+        }
+        unresolved = [item for item in started if item["attempt_id"] not in completed_ids]
+        if unresolved:
+            raise FactoryError(
+                f"red attempt {unresolved[-1]['attempt_id']} has no completion; "
+                "automatic recovery cannot prove termination. Operator decision required: "
+                "confirm that every adapter descendant has terminated; the job remains blocked"
+            )
         try:
             context = _preflight(factory_root, job_dir, job, events, g0, g1)
         except (ConfigurationError, FactoryError) as error:
@@ -708,11 +763,12 @@ def validate_red_event(job_dir, events, event, event_job, job, workflow_version)
     job_id = job.job_id
     kind = event["type"]
     fields = {
+        "RED_STARTED": RED_STARTED_FIELDS,
         "RED_COMPLETED": RED_FIELDS,
         "CHECKPOINT_STARTED": STARTED_FIELDS,
         "CHECKPOINT_COMPLETED": COMPLETED_FIELDS,
     }[kind]
-    required = "TESTS_WRITTEN" if kind == "RED_COMPLETED" else "TESTS_RED_OK"
+    required = "TESTS_WRITTEN" if kind in {"RED_STARTED", "RED_COMPLETED"} else "TESTS_RED_OK"
     approvals = [item for item in events if item["type"] == "G1_APPROVED"]
     g0, valid = _g0_status(events)
     _expect(
@@ -729,7 +785,11 @@ def validate_red_event(job_dir, events, event, event_job, job, workflow_version)
     )
     g1 = approvals[-1]
     later = events[g1["seq"]:]
-    expected_state = "TESTS_RED_OK" if kind == "RED_COMPLETED" and event["outcome"] == "RED" else required
+    expected_state = (
+        "TESTS_RED_OK"
+        if kind == "RED_COMPLETED" and event["outcome"] == "RED"
+        else required
+    )
     _expect(
         event_job
         == job.model_copy(
@@ -744,15 +804,103 @@ def validate_red_event(job_dir, events, event, event_job, job, workflow_version)
     )
     stored = _read_regular(job_dir / g1["manifest_path"], ConfigurationError)
     ids = _manifest_ids(stored)
-    if kind == "RED_COMPLETED":
+    if kind == "RED_STARTED":
+        attempt_id = event["attempt_id"]
         _expect(
-            all(
-                item["attempt_id"] != event["attempt_id"]
-                for item in events
-                if item["type"] == "RED_COMPLETED"
-            ),
+            isinstance(attempt_id, str)
+            and _uuid(attempt_id) is not None
+            and str(_uuid(attempt_id)) == attempt_id,
             job_id,
             "red attempt ID",
+        )
+        directory = f"red/{attempt_id}"
+        previous_starts = [
+            item
+            for item in later
+            if item["type"] == "RED_STARTED"
+        ]
+        completed_ids = {
+            item["attempt_id"]
+            for item in later
+            if item["type"] == "RED_COMPLETED"
+        }
+        root = _reject_job_paths(job_dir, "red", attempt_id)
+        request = _read_regular(root / "request.json", ConfigurationError)
+        environment = _read_regular(root / "environment.json", ConfigurationError)
+        try:
+            request_value = json.loads(
+                request,
+                object_pairs_hook=_strict_json_object,
+                parse_constant=_reject_json_constant,
+            )
+            environment_value = json.loads(
+                environment,
+                object_pairs_hook=_strict_json_object,
+                parse_constant=_reject_json_constant,
+            )
+        except ValueError as error:
+            raise ConfigurationError(
+                f"invalid red start artifact for job {job_id}: {error}"
+            ) from error
+        _expect(
+            all(item["attempt_id"] != attempt_id for item in previous_starts)
+            and all(item["attempt_id"] in completed_ids for item in previous_starts)
+            and event["g1_seq"] == g1["seq"]
+            and event["base_sha"] == g1["job_base_sha"]
+            and event["manifest_sha256"] == g1["manifest_sha256"]
+            and event["request_path"] == f"{directory}/request.json"
+            and event["environment_path"] == f"{directory}/environment.json"
+            and isinstance(request_value, dict)
+            and set(request_value) == REQUEST_KEYS
+            and request == _canonical(request_value)
+            and request_value["request_sha256"] == event["request_sha256"]
+            and request_value["request_sha256"] == _request_hash(request_value)
+            and request_value["job_id"] == job_id
+            and request_value["attempt_id"] == attempt_id
+            and request_value["mode"] == "red"
+            and request_value["head_sha"] == g1["job_base_sha"]
+            and request_value["manifest_sha256"] == g1["manifest_sha256"]
+            and request_value["selected_ids"] == ids
+            and request_value["excluded_ids"] == []
+            and request_value["manifest_path"]
+            == str((job_dir / g1["manifest_path"]).resolve())
+            and isinstance(request_value["adapter_sha256"], str)
+            and SHA256.fullmatch(request_value["adapter_sha256"]) is not None
+            and environment == _canonical(environment_value)
+            and event["environment_sha256"]
+            == g0["environment_sha256"]
+            == _sha256(environment),
+            job_id,
+            "red start",
+        )
+        return
+    if kind == "RED_COMPLETED":
+        starts = [
+            item
+            for item in events
+            if item["type"] == "RED_STARTED" and item["attempt_id"] == event["attempt_id"]
+        ]
+        _expect(
+            len(starts) == 1
+            and events[-1]["seq"] == starts[0]["seq"]
+            and event["started_seq"] == starts[0]["seq"]
+            and all(
+                starts[0][key] == event[completion_key]
+                for key, completion_key in (
+                    ("g1_seq", "g1_seq"),
+                    ("base_sha", "base_sha"),
+                    ("request_path", "request_path"),
+                    ("request_sha256", "request_sha256"),
+                )
+            )
+            and event["environment_sha256"] == starts[0]["environment_sha256"]
+            and not any(
+                item["type"] == "RED_COMPLETED"
+                and item["attempt_id"] == event["attempt_id"]
+                for item in events
+            ),
+            job_id,
+            "red start binding",
         )
         _check_red_artifacts(job_dir, event, g0, g1, ids, job_id)
         return

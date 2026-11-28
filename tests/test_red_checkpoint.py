@@ -102,10 +102,19 @@ class RedCheckpointTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
-            self._types()[-4:],
-            ["G1_APPROVED", "RED_COMPLETED", "CHECKPOINT_STARTED", "CHECKPOINT_COMPLETED"],
+            self._types()[-5:],
+            [
+                "G1_APPROVED",
+                "RED_STARTED",
+                "RED_COMPLETED",
+                "CHECKPOINT_STARTED",
+                "CHECKPOINT_COMPLETED",
+            ],
         )
-        g1, red, intent, done = self._events()[-4:]
+        g1, red_started, red, intent, done = self._events()[-5:]
+        self.assertEqual(red["started_seq"], red_started["seq"])
+        self.assertEqual(red_started["attempt_id"], red["attempt_id"])
+        self.assertEqual(red_started["request_sha256"], red["request_sha256"])
         directory = self.job_dir / "red" / red["attempt_id"]
         request = json.loads((directory / "request.json").read_text(encoding="utf-8"))
         self.assertEqual(
@@ -252,6 +261,23 @@ class RedCheckpointTests(unittest.TestCase):
         self.assertNotEqual(self._g1().returncode, 0)
         self.assertEqual(self._count("RED_COMPLETED"), 0)
 
+    def test_unresolved_red_start_blocks_a_second_adapter_run(self):
+        self._g0_with_author()
+
+        with patch("factory.red.run_approved_adapter", side_effect=KeyboardInterrupt) as adapter:
+            with self.assertRaises(KeyboardInterrupt):
+                self._g1()
+            started = self._event("RED_STARTED")
+            self.assertEqual(self._count("RED_COMPLETED"), 0)
+            before = len(self._events())
+            blocked = self._g1()
+
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("Operator decision required", blocked.stderr)
+        self.assertEqual(adapter.call_count, 1)
+        self.assertEqual(len(self._events()), before)
+        self.assertEqual(started["attempt_id"], self._event("RED_STARTED")["attempt_id"])
+
     def test_checkpoint_interrupted_before_the_commit_continues_without_another_red_run(self):
         self._crash_before_commit()
         self.marker.unlink(missing_ok=True)
@@ -323,26 +349,33 @@ class RedCheckpointTests(unittest.TestCase):
         self.assertNotIn("CHECKPOINT_COMPLETED", self._types())
         self.assertEqual(self._state(), "TESTS_RED_OK")
 
-    def test_initializer_and_plan_need_the_checkpoint_and_only_the_plan_is_available_for_v2(self):
+    def test_initializer_and_plan_require_a_verified_checkpoint(self):
         self._crash_before_commit()
         plan = self._write("plan.json", "{}")
         script = self._write("init.py", "pass\n")
 
-        def blocked():
-            initialize = self._cli("job", "initialize", self.job_id, "--profile", "test-author")
-            prepared = self._cli(
-                "job", "prepare", self.job_id, "--stage", "plan", "--path", str(plan),
-                "--init-script", str(script), "--approve",
-            )
-            for result in (initialize, prepared):
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Traceback", result.stderr)
-            return initialize.stderr
-
-        self.assertIn("checkpoint", blocked())
+        initialize = self._cli("job", "initialize", self.job_id, "--profile", "test-author")
+        prepared = self._cli(
+            "job", "prepare", self.job_id, "--stage", "plan", "--path", str(plan),
+            "--init-script", str(script), "--approve",
+        )
+        for result in (initialize, prepared):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertIn("checkpoint", result.stderr)
         self.assertEqual(self._g1().returncode, 0)
-        self.assertIn("workflow 2", blocked())
-        self.assertEqual(self._state(), "TESTS_RED_OK")
+        prepared = self._cli(
+            "job", "prepare", self.job_id, "--stage", "plan", "--path", str(plan),
+            "--init-script", str(script), "--approve",
+        )
+        self.assertNotEqual(prepared.returncode, 0)
+        self.assertNotIn("workflow 2", prepared.stderr)
+        initialized = self._cli(
+            "job", "initialize", self.job_id, "--profile", "test-author"
+        )
+        self.assertNotEqual(initialized.returncode, 0)
+        self.assertNotIn("workflow 2", initialized.stderr)
+        self.assertIn("INITIALIZER_RUN_STARTED", self._types())
 
     def test_replay_rejects_altered_red_and_checkpoint_evidence(self):
         self._g0_with_author()
@@ -352,6 +385,11 @@ class RedCheckpointTests(unittest.TestCase):
         directory = self.job_dir / "red" / red["attempt_id"]
 
         def event_edits():
+            def started_request(events):
+                next(e for e in events if e["type"] == "RED_STARTED")[
+                    "request_sha256"
+                ] = "0" * 64
+
             def outcome(events):
                 next(e for e in events if e["type"] == "RED_COMPLETED")["outcome"] = "BLOCKED"
 
@@ -367,7 +405,14 @@ class RedCheckpointTests(unittest.TestCase):
             def parent(events):
                 next(e for e in events if e["type"] == "CHECKPOINT_COMPLETED")["parent_sha"] = "1" * 40
 
-            return {"outcome": outcome, "base": base, "sha": sha, "path hash": path_hash, "parent": parent}
+            return {
+                "started request": started_request,
+                "outcome": outcome,
+                "base": base,
+                "sha": sha,
+                "path hash": path_hash,
+                "parent": parent,
+            }
 
         for name, edit in event_edits().items():
             with self.subTest(name):

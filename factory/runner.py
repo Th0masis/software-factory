@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import signal
 import shutil
 import stat
 import subprocess
@@ -263,7 +264,10 @@ def _terminate_process_tree(process):
     if os.name == "nt":
         process._factory_job.terminate()
     else:
-        process.kill()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def _close_process_tree(process):
@@ -283,6 +287,7 @@ def _spawn_process(command, *, cwd, stdin, stdout, stderr, shell, env=None):
     if env is not None:
         options["env"] = env
     if os.name != "nt":
+        options["start_new_session"] = True
         return subprocess.Popen(command, **options)
 
     from .windows_job import WindowsJob
@@ -559,6 +564,10 @@ def run_agent(role, profile, task_file, cwd, session_name):
                         _close_process_tree(process)
                         process.kill()
                     exit_code = process.wait()
+                except (KeyboardInterrupt, SystemExit):
+                    _terminate_process_tree(process)
+                    process.wait()
+                    raise
                 finally:
                     _close_process_tree(process)
     except OSError as error:

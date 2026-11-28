@@ -6,6 +6,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -248,6 +249,7 @@ def capture_environment(adapter, worktree, secret_names):
             "machine": platform.machine(),
         },
         "interpreter": _executable_identity(configured.interpreter, worktree, environment),
+        "factory_interpreter": _executable_identity(sys.executable, worktree, environment),
         "tools": [
             _executable_identity(tool, worktree, environment) for tool in configured.tools
         ],
@@ -698,7 +700,7 @@ def _validate_gate_report(directory, report, started, event, job_id):
         _expect(passed, job_id, "passing report")
 
 
-def _prepare_attempt(factory_root, job_id, current):
+def _prepare_attempt(factory_root, job_id, current, *, require_clean=True):
     job = JobRecord.model_validate(current["job"])
     if current.get("workflow_version") != 2:
         raise FactoryError("initial baseline requires workflow version 2")
@@ -718,7 +720,7 @@ def _prepare_attempt(factory_root, job_id, current):
     secret_names = _validate_secret_env_vars(config)
     environment = capture_environment(adapter, worktree, secret_names)
     head = _git_head(worktree)
-    if _git_status(worktree):
+    if require_clean and _git_status(worktree):
         raise FactoryError("initial baseline requires a clean worktree")
     return project_root, worktree, adapter, secret_names, environment, head
 

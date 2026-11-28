@@ -69,6 +69,7 @@ This contract translates the reviewed Chapter 1 decisions into testable work. It
 - `factory job resume JOB_ID --reason TEXT` returns only to the state saved when the job entered `NEEDS_HUMAN`.
 - Worktree operations are exposed as `factory job worktree attach JOB_ID --branch LOCAL_BRANCH`, `repair JOB_ID`, and `release JOB_ID`. Attach requires `SPEC_APPROVED`; Chapter 5's `approve-spec` command records that state. Chapter 1 does not add a generic CLI path to bypass that precondition.
 - Successful commands emit JSON on stdout. Errors go to stderr: exit `2` for usage/configuration errors and `1` for operational failures.
+- Exit `3` is reserved for a valid v2 Gate progression request blocked because its attempt batch is exhausted and human Gate review is required. The blocked request does not start a Gate.
 - The factory root `config.json` defines `jobs_dir` and `worktrees_dir`; relative values resolve from the factory repository root and must remain inside it. Defaults are `jobs` and `worktrees`.
 - The CLI is invoked from the factory repository root. That current working directory is the factory root used to load `config.json` and resolve relative data paths.
 - `--project PATH` is explicit and identifies the target repository root. Its `.factory/project.json` provides at least `project`, `remote`, and `base_branch`; known later fields such as `checks` and `pr_target` may be present but are not executed in this chapter. The chosen work branch is supplied to `attach`, not stored as a branch template in this project config.

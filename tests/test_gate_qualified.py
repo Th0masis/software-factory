@@ -1,5 +1,6 @@
 import hashlib
 import json
+import types
 import unittest
 
 try:
@@ -68,9 +69,27 @@ class QualifiedGateTests(unittest.TestCase):
         return self._run("full", self.checkpoint, None, record)
 
     def _run(self, mode, base, slice_id=None, record=False):
-        args = ["--slice", slice_id] if slice_id else []
-        args += ["--record"] if record else []
-        return self._cli("job", "gate", self.job_id, "--base", base, "--mode", mode, *args)
+        from factory.gate import evaluate_gate
+        from factory.job import ConfigurationError, FactoryError
+
+        try:
+            result = evaluate_gate(
+                self.factory_root, self.job_id, base, mode, slice_id, record
+            )
+        except (ConfigurationError, FactoryError, OSError) as error:
+            return types.SimpleNamespace(returncode=2, stdout="", stderr=str(error))
+        output = {
+            "verdict": result.verdict,
+            "report_path": str(result.report_path),
+            "report": result.report,
+        }
+        if result.recorded is not None:
+            output["recorded"] = result.recorded
+        return types.SimpleNamespace(
+            returncode=0 if result.verdict in {"PASS", "PASS_WITH_EXCEPTION"} else 1,
+            stdout=json.dumps(output, sort_keys=True),
+            stderr="",
+        )
 
     def _status_code(self):
         return self._cli("job", "status", self.job_id).returncode

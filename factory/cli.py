@@ -13,6 +13,7 @@ from .gate2 import approve_gate_review
 from .job import (
     ConfigurationError,
     FactoryError,
+    GateAttemptsExhausted,
     attach_worktree,
     create_job,
     initialize_job,
@@ -26,6 +27,7 @@ from .job import (
     resume_job,
     run_job,
     transition_job,
+    inspect_job_journal,
 )
 
 
@@ -74,7 +76,10 @@ def _parser():
     gate.add_argument("--base", required=True)
     gate.add_argument("--mode", choices=("fast", "full"), required=True)
     gate.add_argument("--slice")
-    gate.add_argument("--record", action="store_true")
+    journal = job_commands.add_parser("journal")
+    journal_commands = journal.add_subparsers(dest="journal_command", required=True)
+    journal_inspect = journal_commands.add_parser("inspect")
+    journal_inspect.add_argument("job_id")
     review = job_commands.add_parser("gate-review")
     review_commands = review.add_subparsers(dest="review_command", required=True)
     review_approve = review_commands.add_parser("approve")
@@ -155,17 +160,17 @@ def main(argv=None):
             result = resume_job(Path.cwd(), args.job_id, args.reason)
         elif args.job_command == "gate":
             result = evaluate_gate(
-                Path.cwd(), args.job_id, args.base, args.mode, args.slice, args.record
+                Path.cwd(), args.job_id, args.base, args.mode, args.slice
             )
             output = {
                 "verdict": result.verdict,
                 "report_path": str(result.report_path),
                 "report": result.report,
             }
-            if result.recorded is not None:
-                output["recorded"] = result.recorded
             print(json.dumps(output, sort_keys=True))
             return 0 if result.verdict in {"PASS", "PASS_WITH_EXCEPTION"} else 1
+        elif args.job_command == "journal":
+            result = inspect_job_journal(Path.cwd(), args.job_id)
         elif args.job_command == "gate-review":
             result = approve_gate_review(
                 Path.cwd(), args.job_id, args.stage, args.slice, args.reason, args.approve
@@ -197,6 +202,9 @@ def main(argv=None):
                 result = release_worktree(Path.cwd(), args.job_id)
         else:
             result = list_jobs(Path.cwd())
+    except GateAttemptsExhausted as error:
+        print(str(error), file=sys.stderr)
+        return 3
     except (ConfigurationError, ValidationError) as error:
         print(str(error), file=sys.stderr)
         return 2

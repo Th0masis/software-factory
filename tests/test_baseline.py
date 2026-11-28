@@ -273,6 +273,15 @@ class BaselineTests(unittest.TestCase):
             [{"path": "README.md", "sha256": hashlib.sha256((self.worktree / "README.md").read_bytes()).hexdigest()}],
         )
         self.assertTrue(environment["interpreter"]["version"])
+        factory_interpreter = environment["factory_interpreter"]
+        self.assertEqual(
+            Path(factory_interpreter["path"]).resolve(), Path(sys.executable).resolve()
+        )
+        self.assertEqual(
+            factory_interpreter["sha256"],
+            hashlib.sha256(Path(sys.executable).resolve().read_bytes()).hexdigest(),
+        )
+        self.assertTrue(factory_interpreter["version"])
         self.assertEqual(environment["adapter_sha256"], started["adapter_sha256"])
         report_bytes = (self.job_dir / completed["report_path"]).read_bytes()
         self.assertEqual(hashlib.sha256(report_bytes).hexdigest(), completed["report_sha256"])

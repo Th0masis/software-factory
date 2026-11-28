@@ -1,6 +1,10 @@
 import copy
+import io
 import json
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
 
 try:
     import test_baseline as baseline_tests
@@ -12,6 +16,7 @@ except ImportError:
     from tests import test_test_author as author_tests
 
 from factory.adapter import AdapterConfig
+from factory.cli import main as cli_main
 from factory.gate2 import _slice_proof
 
 SAVE = "tests/test_profile.py::test_save"
@@ -81,9 +86,12 @@ class GateV2Tests(red_tests.RedCheckpointTests):
         extra = (["--init-script", str(script_path)] if with_script else []) + (
             ["--approve"] if approve else []
         )
-        return self._cli(
+        result = self._cli(
             "job", "prepare", self.job_id, "--stage", "plan", "--path", str(plan_path), *extra
         )
+        if approve and result.returncode == 0:
+            self.checkpoint = self._head()
+        return result
 
     def _ready(self):
         self._g0_with_author()
@@ -145,6 +153,148 @@ class GateV2Tests(red_tests.RedCheckpointTests):
             )
         return report
 
+    def _invoke_cli(self, args, runner):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("factory.cli.Path.cwd", return_value=self.factory_root):
+            with patch("factory.runner.run_agent", side_effect=runner):
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    code = cli_main(args)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_v2_initializer_produces_a_reviewable_plan_candidate(self):
+        self._g0_with_author()
+        self.assertEqual(self._g1().returncode, 0)
+        self.agent_impl = lambda _cwd: self._result(
+            text=json.dumps({"plan": PLAN, "init_script": "pass\n"})
+        )
+
+        initialized = self._cli(
+            "job", "initialize", self.job_id, "--profile", "test-author"
+        )
+
+        self.assertEqual(initialized.returncode, 0, initialized.stderr)
+        event = self._events()[-1]
+        self.assertEqual(event["type"], "INITIALIZER_RUN_COMPLETED")
+        self.assertIn("schema_version 2", self.calls[-1]["task"].decode())
+        approved = self._cli(
+            "job",
+            "prepare",
+            self.job_id,
+            "--stage",
+            "plan",
+            "--path",
+            str(self.job_dir / event["plan_path"]),
+            "--init-script",
+            str(self.job_dir / event["init_script_path"]),
+            "--approve",
+        )
+        self.assertEqual(approved.returncode, 0, approved.stderr)
+        self.assertEqual(self._state(), "BUILDING")
+
+    def test_v2_run_builds_slices_records_gates_and_finishes_review(self):
+        self._planned()
+        call_count = 0
+        slice_pairs = {
+            "s1": [(OLD, "PASS", None), (SAVE, "PASS", None), (REJECT, "NOT_EXECUTED", None), (DELETE, "NOT_EXECUTED", None)],
+            "s2": [(OLD, "PASS", None), (SAVE, "PASS", None), (REJECT, "PASS", None), (DELETE, "NOT_EXECUTED", None)],
+            "s3": [(OLD, "PASS", None), (SAVE, "PASS", None), (REJECT, "PASS", None), (DELETE, "PASS", None)],
+        }
+
+        def fake_builder(_role, _profile, task_file, worktree, _session_name):
+            nonlocal call_count
+            call_count += 1
+            task = Path(task_file).read_text(encoding="utf-8")
+            slice_id = next(item for item in ("s1", "s2", "s3") if f"Slice: {item}\n" in task)
+            item = next(
+                item for feature in PLAN["features"] for item in feature["slices"]
+                if item["id"] == slice_id
+            )
+            target = worktree / item["paths"][0]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"implemented = {call_count}\n", encoding="utf-8")
+            self._git(worktree, "add", "--", item["paths"][0])
+            self._git(worktree, "commit", "--quiet", "-m", f"builder {slice_id}")
+            self.marker.with_name(self.marker.name + ".slice").write_text(
+                json.dumps({"tests": slice_pairs[slice_id]}), encoding="utf-8"
+            )
+            if slice_id == "s3":
+                self.marker.with_name(self.marker.name + ".full").write_text(
+                    json.dumps(
+                        {
+                            "tests": [
+                                (OLD, "PASS", None),
+                                (SAVE, "PASS", None),
+                                (REJECT, "PASS", None),
+                                (DELETE, "PASS", None),
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return self._result(text=f"Completed {slice_id}")
+
+        code, stdout, stderr = self._invoke_cli(
+            ["job", "run", self.job_id, "--profile", "test-author"], fake_builder
+        )
+
+        self.assertEqual(code, 0, stderr + stdout)
+        self.assertEqual(call_count, 3)
+        self.assertEqual(json.loads(stdout)["job"]["state"], "REVIEW")
+        self.assertEqual(
+            [event["type"] for event in self._events()].count("BUILDER_ATTEMPT_STARTED"),
+            3,
+        )
+        self.assertEqual(
+            [event["type"] for event in self._events()].count("SLICE_GATE_RECORDED"),
+            3,
+        )
+        self.assertEqual(
+            [event["type"] for event in self._events()].count("FINAL_GATE_RECORDED"),
+            1,
+        )
+        self.assertTrue(all(item["passes"] for item in json.loads(
+            (self.job_dir / "features.json").read_text(encoding="utf-8")
+        )["features"][0]["slices"]))
+        self.assertEqual(self._status(), "")
+        self.assertTrue((self.worktree / ".factory" / "init.py").is_file())
+        self.assertFalse((self.worktree / ".factory" / "task.md").exists())
+
+    def test_exhausted_v2_gate_batch_returns_three_before_starting_builder(self):
+        self._planned()
+        self._commit("src/profile.py")
+        self._scenario(
+            "slice",
+            (OLD, "PASS"),
+            (SAVE, "ASSERTION_FAILURE"),
+            (REJECT, "NOT_EXECUTED"),
+            (DELETE, "NOT_EXECUTED"),
+        )
+        from factory.gate2 import evaluate_gate_v2
+
+        for _ in range(3):
+            result = evaluate_gate_v2(
+                self.factory_root,
+                self.job_id,
+                self.checkpoint,
+                "fast",
+                "s1",
+                record=True,
+            )
+            self.assertEqual(result.verdict, "FAIL")
+        starts_before = self._count("GATE_ATTEMPT_STARTED")
+
+        def runner_must_not_start(*_args):
+            raise AssertionError("exhausted Gate batch must block the Builder")
+
+        code, _stdout, stderr = self._invoke_cli(
+            ["job", "run", self.job_id, "--profile", "test-author"],
+            runner_must_not_start,
+        )
+
+        self.assertEqual(code, 3, stderr)
+        self.assertEqual(self._count("GATE_ATTEMPT_STARTED"), starts_before)
+        self.assertNotIn("BUILDER_ATTEMPT_STARTED", self._types())
+
     # Plan approval
 
     def test_v2_plan_is_validated_and_journaled_and_enters_building(self):
@@ -154,7 +304,9 @@ class GateV2Tests(red_tests.RedCheckpointTests):
         result = self._approve_plan()
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self._types()[before:], ["PLAN_APPROVED"])
+        self.assertEqual(
+            self._types()[before:], ["PLAN_APPROVAL_STARTED", "PLAN_APPROVED"]
+        )
         event = self._events()[-1]
         checkpoint = [e for e in self._events() if e["type"] == "CHECKPOINT_COMPLETED"][-1]
         g0 = [e for e in self._events() if e["type"] == "G0_APPROVED"][-1]
@@ -174,8 +326,44 @@ class GateV2Tests(red_tests.RedCheckpointTests):
             event["init_script_sha256"],
         )
         self.assertEqual(self._head(), self.checkpoint)
-        self.assertFalse((self.worktree / ".factory" / "init.py").exists())
+        self.assertTrue((self.worktree / ".factory" / "init.py").is_file())
         self.assertEqual(self._cli("job", "status", self.job_id).returncode, 0)
+
+    def test_interrupted_plan_setup_commit_is_recovered_without_a_second_commit(self):
+        self._ready()
+        from factory import gate2
+
+        append = gate2._append_event
+
+        def interrupt_after_setup(job_dir, current, job, kind, reason, details):
+            if kind == "PLAN_APPROVED":
+                raise KeyboardInterrupt
+            return append(job_dir, current, job, kind, reason, details)
+
+        with patch("factory.gate2._append_event", side_effect=interrupt_after_setup):
+            with self.assertRaises(KeyboardInterrupt):
+                self._approve_plan()
+
+        self.assertEqual(self._types()[-1], "PLAN_APPROVAL_STARTED")
+        setup_commit = self._head()
+        self.assertNotEqual(setup_commit, self.checkpoint)
+        self.assertEqual(
+            self._git(
+                self.worktree,
+                "rev-list",
+                "--count",
+                f"{self.checkpoint}..{setup_commit}",
+            ).strip(),
+            "1",
+        )
+
+        recovered = self._approve_plan()
+
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        event = self._events()[-1]
+        self.assertEqual(event["setup_commit"], setup_commit)
+        self.assertEqual(self._head(), setup_commit)
+        self.assertEqual(self._count("PLAN_APPROVAL_STARTED"), 1)
 
     def test_v2_plan_needs_approval_script_checkpoint_and_is_approved_once(self):
         self._crash_before_commit()

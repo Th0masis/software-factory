@@ -122,6 +122,20 @@ class GateCliTests(unittest.TestCase):
         self.assertEqual((self.job_dir / "job.json").read_bytes(), job_snapshot)
         self.assertEqual((self.job_dir / "events.jsonl").read_bytes(), event_log)
 
+    def test_gate_cli_rejects_record_option(self):
+        result = self._run_cli(
+            "job",
+            "gate",
+            self.job_id,
+            "--base",
+            self.job["base_sha"],
+            "--mode",
+            "fast",
+            "--record",
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unrecognized arguments: --record", result.stderr)
+
     def test_scope_violation_fails_and_skips_checks(self):
         outside_scope = self.worktree / "unapproved.txt"
         outside_scope.write_text("not approved\n", encoding="utf-8")

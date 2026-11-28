@@ -468,8 +468,11 @@ def _run(factory_root, job_id, discard):
         if profile_name is None or profile_name not in config.profiles:
             raise ConfigurationError("test_author_profile is not configured")
         profile = config.profiles[profile_name]
-        if REQUIRED_DENY not in profile.deny_tools:
-            raise ConfigurationError(f"the Test Author profile must deny {REQUIRED_DENY!r}")
+        effective_denies = set(config.runner.deny_tools + profile.deny_tools)
+        if not {REQUIRED_DENY, "shell(git push)"} <= effective_denies:
+            raise ConfigurationError(
+                "the effective Test Author tool policy must deny git commit and git push"
+            )
         g0, valid = _g0_status(events)
         if g0 is None or not valid:
             raise FactoryError("G0 is missing or invalidated by a later baseline attempt")
@@ -490,8 +493,9 @@ def _run(factory_root, job_id, discard):
         factory_dir = worktree / ".factory"
         if factory_dir.is_symlink() or not factory_dir.is_dir() or os.path.lexists(task_file):
             raise ConfigurationError("Test Author task path is missing or already exists")
-        if not runs:
-            _current_g0(factory_root, job_id, current, events)
+        _current_g0(
+            factory_root, job_id, current, events, require_clean=not restart
+        )
 
         base_sha = g0["job_base_sha"]
         scope = parse_scope(_read_regular(job_dir / g0["scope_path"], ConfigurationError))
